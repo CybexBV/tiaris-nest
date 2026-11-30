@@ -31,8 +31,10 @@ pub(crate) fn write_public_json(path: &Path, body: &[u8], maximum: usize) -> Res
             return Err(error).with_context(|| format!("inspect {}", parent.display()));
         }
     }
-    if crate::state_files::regular_file_matches(path, body, 0o644) {
-        crate::state_files::ensure_parent_dir_synced(parent)?;
+    let dir_lock = crate::state_files::dir_sync_lock(parent);
+    let _dir_guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(identity) = crate::state_files::regular_file_matches(path, body, 0o644) {
+        crate::state_files::confirm_durable_identity(parent, path, identity)?;
         return Ok(());
     }
     let name = path
@@ -52,8 +54,8 @@ pub(crate) fn write_public_json(path: &Path, body: &[u8], maximum: usize) -> Res
         file.set_permissions(fs::Permissions::from_mode(0o644))?;
         file.write_all(body)?;
         file.sync_all()?;
-        fs::rename(&temporary, path).with_context(|| format!("replace {}", path.display()))?;
-        crate::state_files::sync_parent_dir(parent)?;
+        drop(file);
+        crate::state_files::rename_and_sync(parent, &temporary, path)?;
         Ok(())
     })();
     if result.is_err() {

@@ -18,7 +18,7 @@
 //! Directories are created 0700 and must not be links. Read-modify-write
 //! sequences hold `lock(dir)`, one async lock per directory in this process.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -102,10 +102,40 @@ fn record_path(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(name))
 }
 
-/// Whether `path` is already a regular, non-symlink, single-link file owned by
-/// the current effective UID with exact `expected_mode` and exact `expected`
-/// bytes. Used by atomic writers to skip no-op temp-file/fsync/rename cycles.
-pub(crate) fn regular_file_matches(path: &Path, expected: &[u8], expected_mode: u32) -> bool {
+/// Stable identity of a regular file confirmed durable in its parent directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    size: u64,
+}
+
+impl FileIdentity {
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+            size: metadata.len(),
+        }
+    }
+}
+
+/// Returns the file's identity if `path` is already a regular, non-symlink,
+/// single-link file owned by the current effective UID with exact
+/// `expected_mode` and exact `expected` bytes.
+pub(crate) fn regular_file_matches(
+    path: &Path,
+    expected: &[u8],
+    expected_mode: u32,
+) -> Option<FileIdentity> {
     regular_file_matches_owner(path, expected, expected_mode, None)
 }
 
@@ -115,17 +145,13 @@ pub(crate) fn regular_file_matches_owner(
     expected: &[u8],
     expected_mode: u32,
     expected_owner: Option<(u32, u32)>,
-) -> bool {
-    let Ok(file) = fs::OpenOptions::new()
+) -> Option<FileIdentity> {
+    let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
-    else {
-        return false;
-    };
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
+        .ok()?;
+    let metadata = file.metadata().ok()?;
     let (expected_uid, expected_gid) = match expected_owner {
         Some((uid, gid)) => (uid, Some(gid)),
         None => (unsafe { libc::geteuid() }, None),
@@ -137,54 +163,87 @@ pub(crate) fn regular_file_matches_owner(
         || metadata.permissions().mode() & 0o777 != expected_mode
         || metadata.len() != expected.len() as u64
     {
-        return false;
+        return None;
     }
     let mut existing = Vec::with_capacity(expected.len());
-    if file
-        .take(expected.len() as u64 + 1)
+    file.take(expected.len() as u64 + 1)
         .read_to_end(&mut existing)
-        .is_err()
-    {
-        return false;
-    }
-    existing == expected
+        .ok()?;
+    (existing == expected).then(|| FileIdentity::from_metadata(&metadata))
 }
 
-fn unsynced_dirs() -> &'static Mutex<HashSet<PathBuf>> {
-    static UNSYNCED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    UNSYNCED.get_or_init(|| Mutex::new(HashSet::new()))
+/// Per-directory mutex serializing skip decisions, renames, and directory
+/// fsyncs so concurrent writers cannot interleave a sync with a newer rename.
+pub(crate) fn dir_sync_lock(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = map.lock().unwrap_or_else(|e| e.into_inner());
+    locks
+        .entry(dir.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }
 
-/// Fsync `dir` after an atomic rename and track any failure so subsequent
-/// identical writes cannot skip past an unsynced directory entry.
-pub(crate) fn sync_parent_dir(dir: &Path) -> Result<()> {
-    let result = fs::File::open(dir)
-        .with_context(|| format!("open directory {}", dir.display()))
-        .and_then(|file| {
-            file.sync_all()
-                .with_context(|| format!("sync directory {}", dir.display()))
-        });
-    let mut unsynced = unsynced_dirs().lock().unwrap_or_else(|e| e.into_inner());
-    match &result {
-        Ok(()) => {
-            unsynced.remove(dir);
-        }
-        Err(_) => {
-            unsynced.insert(dir.to_path_buf());
-        }
-    }
-    result
+fn durable_files() -> &'static Mutex<HashMap<PathBuf, FileIdentity>> {
+    static DURABLE: OnceLock<Mutex<HashMap<PathBuf, FileIdentity>>> = OnceLock::new();
+    DURABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Retry directory fsync when a prior rename into `dir` succeeded but its
-/// directory sync failed. Zero syscalls in the normal synced case.
-pub(crate) fn ensure_parent_dir_synced(dir: &Path) -> Result<()> {
-    let needs_sync = unsynced_dirs()
+fn sync_dir_raw(dir: &Path) -> Result<()> {
+    fs::File::open(dir)
+        .with_context(|| format!("open directory {}", dir.display()))?
+        .sync_all()
+        .with_context(|| format!("sync directory {}", dir.display()))?;
+    Ok(())
+}
+
+/// Confirm that `identity` at `path` is durably linked in `dir` within this
+/// process. The first match after startup or after a failed directory sync
+/// fsyncs `dir` once before allowing callers to skip a repeat write.
+/// Callers must hold [`dir_sync_lock`]`(dir)`.
+pub(crate) fn confirm_durable_identity(
+    dir: &Path,
+    path: &Path,
+    identity: FileIdentity,
+) -> Result<()> {
+    let already_durable = durable_files()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(dir);
-    if needs_sync {
-        sync_parent_dir(dir)?;
+        .get(path)
+        == Some(&identity);
+    if already_durable {
+        return Ok(());
+    }
+    sync_dir_raw(dir)?;
+    let mut durable = durable_files().lock().unwrap_or_else(|e| e.into_inner());
+    if durable.len() >= 1024 {
+        durable.clear();
+    }
+    durable.insert(path.to_path_buf(), identity);
+    Ok(())
+}
+
+/// Atomically rename `temporary` onto `path`, fsync `dir`, and record `path`'s
+/// durable identity. Callers must hold [`dir_sync_lock`]`(dir)`.
+pub(crate) fn rename_and_sync(dir: &Path, temporary: &Path, path: &Path) -> Result<()> {
+    let expected =
+        fs::symlink_metadata(temporary).with_context(|| format!("stat {}", temporary.display()))?;
+    fs::rename(temporary, path).with_context(|| format!("replace {}", path.display()))?;
+    if let Err(error) = sync_dir_raw(dir) {
+        durable_files()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
+        return Err(error);
+    }
+    if let Ok(after) = fs::symlink_metadata(path) {
+        if after.is_file() && after.dev() == expected.dev() && after.ino() == expected.ino() {
+            let mut durable = durable_files().lock().unwrap_or_else(|e| e.into_inner());
+            if durable.len() >= 1024 {
+                durable.clear();
+            }
+            durable.insert(path.to_path_buf(), FileIdentity::from_metadata(&after));
+        }
     }
     Ok(())
 }
@@ -196,8 +255,10 @@ pub(crate) fn write_bytes(dir: &Path, name: &str, bytes: &[u8], max_bytes: u64) 
     }
     ensure_dir(dir)?;
     let path = record_path(dir, name)?;
-    if regular_file_matches(&path, bytes, 0o600) {
-        ensure_parent_dir_synced(dir)?;
+    let dir_lock = dir_sync_lock(dir);
+    let _dir_guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(identity) = regular_file_matches(&path, bytes, 0o600) {
+        confirm_durable_identity(dir, &path, identity)?;
         return Ok(());
     }
     let mut suffix = [0u8; 8];
@@ -213,8 +274,8 @@ pub(crate) fn write_bytes(dir: &Path, name: &str, bytes: &[u8], max_bytes: u64) 
             .with_context(|| format!("create {}", temporary.display()))?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, &path).with_context(|| format!("replace {}", path.display()))?;
-        sync_parent_dir(dir)?;
+        drop(file);
+        rename_and_sync(dir, &temporary, &path)?;
         Ok(())
     })();
     if written.is_err() {
@@ -493,27 +554,31 @@ mod tests {
     }
 
     #[test]
-    fn failed_directory_sync_is_retried_before_skipping_identical_write() {
-        let dir = dir("unsynced-retry");
+    fn unconfirmed_file_identity_is_synced_before_skipping_identical_write() {
+        let dir = dir("durable-confirm");
         write(&dir, "a.json", "test.v1", 1024, &json!({"x": 1})).unwrap();
-        // Simulate a prior rename whose parent directory fsync failed.
-        unsynced_dirs()
+        let path = dir.join("a.json");
+        let original_ino = fs::metadata(&path).unwrap().ino();
+        assert!(
+            durable_files()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&path)
+        );
+        // Simulate either a process restart or a prior rename whose dir fsync failed.
+        durable_files()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(dir.clone());
-        assert!(
-            unsynced_dirs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&dir)
-        );
-        // Repeating the identical write must sync the parent dir and clear it.
+            .remove(&path);
+        // Repeating the identical write must sync the parent dir and re-confirm
+        // durability without rewriting the file inode.
         write(&dir, "a.json", "test.v1", 1024, &json!({"x": 1})).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), original_ino);
         assert!(
-            !unsynced_dirs()
+            durable_files()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(&dir)
+                .contains_key(&path)
         );
         fs::remove_dir_all(&dir).unwrap();
     }

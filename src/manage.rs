@@ -3520,13 +3520,20 @@ fn write_secure_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 fn write_secure_json_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    let parent = path.parent();
+    if let Some(parent) = parent {
         fs::create_dir_all(parent)?;
     }
     #[cfg(unix)]
-    if crate::state_files::regular_file_matches(path, bytes, 0o600) {
-        if let Some(parent) = path.parent() {
-            crate::state_files::ensure_parent_dir_synced(parent)?;
+    let _dir_lock = parent.map(crate::state_files::dir_sync_lock);
+    #[cfg(unix)]
+    let _dir_guard = _dir_lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(unix)]
+    if let Some(identity) = crate::state_files::regular_file_matches(path, bytes, 0o600) {
+        if let Some(parent) = parent {
+            crate::state_files::confirm_durable_identity(parent, path, identity)?;
         }
         return Ok(());
     }
@@ -3577,6 +3584,12 @@ fn write_secure_json_bytes_via_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Res
         .with_context(|| format!("failed to sync temporary {}", tmp.display()))?;
     drop(file);
 
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        crate::state_files::rename_and_sync(parent, tmp, path)?;
+        return Ok(());
+    }
+
     fs::rename(tmp, path).with_context(|| {
         format!(
             "failed to replace managed state {} with {}",
@@ -3591,7 +3604,10 @@ fn write_secure_json_bytes_via_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Res
 #[cfg(unix)]
 fn sync_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        crate::state_files::sync_parent_dir(parent)?;
+        let dir = fs::File::open(parent)
+            .with_context(|| format!("failed to open directory {}", parent.display()))?;
+        dir.sync_all()
+            .with_context(|| format!("failed to sync directory {}", parent.display()))?;
     }
     Ok(())
 }

@@ -174,19 +174,20 @@ def install_firewall(address=None):
         command('nft', '--check', '-f', '-', input=rules, check=True)
         command('nft', '-f', '-', input=rules, check=True)
     if rendered_sha256 is not None:
-        after = command('nft', '-n', 'list', 'table', 'inet', TABLE)
-        if after.returncode == 0:
-            write(
-                stamp,
-                canonical({
-                    'rendered_sha256': rendered_sha256,
-                    'live_table': normalize_firewall_listing(after.stdout),
-                }),
-                mode=0o644,
-                group=0,
-            )
-        else:
+        try:
+            after = command('nft', '-n', 'list', 'table', 'inet', TABLE, check=True)
+        except Exception:
             stamp.unlink(missing_ok=True)
+            raise
+        write(
+            stamp,
+            canonical({
+                'rendered_sha256': rendered_sha256,
+                'live_table': normalize_firewall_listing(after.stdout),
+            }),
+            mode=0o644,
+            group=0,
+        )
     else:
         stamp.unlink(missing_ok=True)
 

@@ -103,6 +103,8 @@ fn persist_at_timestamp(
     let parent = state_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("PXE state directory missing"))?;
+    let dir_lock = crate::state_files::dir_sync_lock(parent);
+    let _dir_guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
     let path = parent.join("pxe-discovery.json");
     let before_meta = fs::symlink_metadata(&path).ok();
     let before_doc = fs::read(&path)
@@ -131,27 +133,25 @@ fn persist_at_timestamp(
             }));
         }
     }
-    let existing_safe = before_meta.as_ref().is_some_and(|meta| {
-        meta.file_type().is_file()
+    let existing_identity = before_meta.as_ref().and_then(|meta| {
+        (meta.file_type().is_file()
             && meta.nlink() == 1
             && meta.uid() == unsafe { libc::geteuid() }
-            && meta.permissions().mode() & 0o777 == 0o600
+            && meta.permissions().mode() & 0o777 == 0o600)
+            .then(|| crate::state_files::FileIdentity::from_metadata(meta))
     });
-    if existing_safe {
-        if let Some(doc) = before_doc.as_ref() {
-            let desired_value = serde_json::to_value(&desired)?;
-            let same_content = doc.get("desired") == Some(&desired_value)
-                && doc.get("bootloader_filename").and_then(Value::as_str)
-                    == Some(bootloader_filename);
-            let heartbeat_fresh = desired.is_none()
-                || doc
-                    .get("received_at")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|at| at <= now && now - at < HEARTBEAT_REFRESH_INTERVAL_SECONDS);
-            if same_content && heartbeat_fresh {
-                crate::state_files::ensure_parent_dir_synced(parent)?;
-                return Ok(());
-            }
+    if let (Some(identity), Some(doc)) = (existing_identity, before_doc.as_ref()) {
+        let desired_value = serde_json::to_value(&desired)?;
+        let same_content = doc.get("desired") == Some(&desired_value)
+            && doc.get("bootloader_filename").and_then(Value::as_str) == Some(bootloader_filename);
+        let heartbeat_fresh = desired.is_none()
+            || doc
+                .get("received_at")
+                .and_then(Value::as_i64)
+                .is_some_and(|at| at <= now && now - at < HEARTBEAT_REFRESH_INTERVAL_SECONDS);
+        if same_content && heartbeat_fresh {
+            crate::state_files::confirm_durable_identity(parent, &path, identity)?;
+            return Ok(());
         }
     }
     let value = json!({"received_at":now, "desired":desired,
@@ -169,10 +169,10 @@ fn persist_at_timestamp(
             .open(&temporary)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, &path)?;
+        drop(file);
         // The rename itself must survive a power cut: a withdrawal that came
         // back as the older document would answer network starts again.
-        crate::state_files::sync_parent_dir(parent)?;
+        crate::state_files::rename_and_sync(parent, &temporary, &path)?;
         Ok(())
     })();
     if result.is_err() {
