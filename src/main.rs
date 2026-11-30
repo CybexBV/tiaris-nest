@@ -201,7 +201,7 @@ async fn run_server(
     tiaris_nest::activity::spawn(state.clone());
     tiaris_nest::resources::spawn(
         state.db.clone(),
-        state.config.paths.data_dir.join("resources.json"),
+        resources_evidence_path(&state.config.paths.data_dir),
     );
     db::spawn_maintenance(state.db.clone(), state.config.paths.database_path.clone());
     let app = router(state.clone());
@@ -216,6 +216,37 @@ async fn run_server(
     .with_graceful_shutdown(shutdown_signal())
     .await
     .context("server failed")
+}
+
+/// Write the 30-second resource diagnostics projection to systemd's tmpfs
+/// `RuntimeDirectory` (`/run/tiaris-nest/resources.json` on installed
+/// appliances) to avoid idle flash writes on `TIARIS_STATE`. Outside systemd
+/// `RuntimeDirectory` (standalone runs and component fixtures such as
+/// `tools/qualify-memory.py`), keep `paths.data_dir/resources.json`.
+fn resources_evidence_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    resources_evidence_path_with(data_dir, std::env::var_os("RUNTIME_DIRECTORY").as_deref())
+}
+
+fn resources_evidence_path_with(
+    data_dir: &std::path::Path,
+    runtime_directory: Option<&std::ffi::OsStr>,
+) -> std::path::PathBuf {
+    if let Some(dir) = runtime_directory.and_then(|value| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let first = value.as_bytes().split(|&b| b == b':').next()?;
+            (!first.is_empty()).then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(first)))
+        }
+        #[cfg(not(unix))]
+        {
+            let path = std::path::PathBuf::from(value);
+            (!path.as_os_str().is_empty()).then_some(path)
+        }
+    }) {
+        return dir.join("resources.json");
+    }
+    data_dir.join("resources.json")
 }
 
 /// Tells systemd the service lives only while its own HTTP server answers a
@@ -403,5 +434,32 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = receiver.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"WATCHDOG=1");
+    }
+
+    #[test]
+    fn resources_evidence_uses_runtime_directory_when_present() {
+        let data_dir = std::path::Path::new("/var/lib/tiaris-nest/state/agent");
+        assert_eq!(
+            super::resources_evidence_path_with(data_dir, None),
+            std::path::PathBuf::from("/var/lib/tiaris-nest/state/agent/resources.json")
+        );
+        assert_eq!(
+            super::resources_evidence_path_with(data_dir, Some(std::ffi::OsStr::new(""))),
+            std::path::PathBuf::from("/var/lib/tiaris-nest/state/agent/resources.json")
+        );
+        assert_eq!(
+            super::resources_evidence_path_with(
+                data_dir,
+                Some(std::ffi::OsStr::new("/run/tiaris-nest"))
+            ),
+            std::path::PathBuf::from("/run/tiaris-nest/resources.json")
+        );
+        assert_eq!(
+            super::resources_evidence_path_with(
+                data_dir,
+                Some(std::ffi::OsStr::new("/run/tiaris-nest:/run/other"))
+            ),
+            std::path::PathBuf::from("/run/tiaris-nest/resources.json")
+        );
     }
 }

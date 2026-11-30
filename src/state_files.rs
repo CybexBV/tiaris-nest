@@ -21,7 +21,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -102,6 +102,54 @@ fn record_path(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(name))
 }
 
+/// Whether `path` is already a regular, non-symlink, single-link file owned by
+/// the current effective UID with exact `expected_mode` and exact `expected`
+/// bytes. Used by atomic writers to skip no-op temp-file/fsync/rename cycles.
+pub(crate) fn regular_file_matches(path: &Path, expected: &[u8], expected_mode: u32) -> bool {
+    regular_file_matches_owner(path, expected, expected_mode, None)
+}
+
+/// Same as [`regular_file_matches`], also checking `(uid, gid)` when `Some`.
+pub(crate) fn regular_file_matches_owner(
+    path: &Path,
+    expected: &[u8],
+    expected_mode: u32,
+    expected_owner: Option<(u32, u32)>,
+) -> bool {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let (expected_uid, expected_gid) = match expected_owner {
+        Some((uid, gid)) => (uid, Some(gid)),
+        None => (unsafe { libc::geteuid() }, None),
+    };
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != expected_uid
+        || expected_gid.is_some_and(|gid| metadata.gid() != gid)
+        || metadata.permissions().mode() & 0o777 != expected_mode
+        || metadata.len() != expected.len() as u64
+    {
+        return false;
+    }
+    let mut existing = Vec::with_capacity(expected.len());
+    if file
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut existing)
+        .is_err()
+    {
+        return false;
+    }
+    existing == expected
+}
+
 /// Writes `bytes` as `dir/name` atomically.
 pub(crate) fn write_bytes(dir: &Path, name: &str, bytes: &[u8], max_bytes: u64) -> Result<()> {
     if bytes.len() as u64 > max_bytes {
@@ -109,6 +157,9 @@ pub(crate) fn write_bytes(dir: &Path, name: &str, bytes: &[u8], max_bytes: u64) 
     }
     ensure_dir(dir)?;
     let path = record_path(dir, name)?;
+    if regular_file_matches(&path, bytes, 0o600) {
+        return Ok(());
+    }
     let mut suffix = [0u8; 8];
     rand::rngs::OsRng.fill_bytes(&mut suffix);
     let temporary = dir.join(format!(".{name}.tmp-{}", hex::encode(suffix)));
@@ -375,6 +426,29 @@ mod tests {
         // A write still in progress keeps its temporary file.
         assert!(dir.join(".b.json.tmp-0022").exists());
         assert!(list(&dir.join("missing"), ".json", 10).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn identical_write_skips_rewrite_but_mode_or_content_change_rewrites() {
+        let dir = dir("noop-skip");
+        write(&dir, "a.json", "test.v1", 1024, &json!({"x": 1})).unwrap();
+        let path = dir.join("a.json");
+        let original_ino = fs::metadata(&path).unwrap().ino();
+        write(&dir, "a.json", "test.v1", 1024, &json!({"x": 1})).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), original_ino);
+        // Altered permissions must still be repaired with a fresh atomic write.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write(&dir, "a.json", "test.v1", 1024, &json!({"x": 1})).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let repaired_ino = fs::metadata(&path).unwrap().ino();
+        assert_ne!(repaired_ino, original_ino);
+        // Content change replaces the file.
+        write(&dir, "a.json", "test.v1", 1024, &json!({"x": 2})).unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), repaired_ino);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

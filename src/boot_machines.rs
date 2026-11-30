@@ -231,7 +231,12 @@ pub fn load(data_dir: &Path) -> Record {
 pub async fn save(data_dir: &Path, record: &Record) -> Result<()> {
     let dir = dir(data_dir);
     let _guard = crate::state_files::lock(&dir).await;
-    crate::state_files::write(&dir, FILE, SCHEMA, MAX_BYTES, record)
+    let record = record.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::state_files::write(&dir, FILE, SCHEMA, MAX_BYTES, &record)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("join boot machine state write: {error}"))?
 }
 
 #[cfg(test)]

@@ -213,13 +213,17 @@ async fn update_check_state(data_dir: &Path, change: impl FnOnce(&mut CheckState
     let mut state = check_state(data_dir).await?;
     change(&mut state);
     state.last_error = state.last_error.chars().take(500).collect();
-    crate::state_files::write(
-        &dir,
-        CHECK_STATE_FILE,
-        CHECK_STATE_SCHEMA,
-        MAX_CHECK_STATE_BYTES,
-        &state,
-    )
+    tokio::task::spawn_blocking(move || {
+        crate::state_files::write(
+            &dir,
+            CHECK_STATE_FILE,
+            CHECK_STATE_SCHEMA,
+            MAX_CHECK_STATE_BYTES,
+            &state,
+        )
+    })
+    .await
+    .map_err(|error| anyhow!("join software update state write: {error}"))?
 }
 
 fn parse_timestamp(value: Option<&str>) -> Option<DateTime<Utc>> {

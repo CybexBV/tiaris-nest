@@ -20,12 +20,16 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
 pub const CAPABILITY: &str = "pxe_proxy_v1";
 const STATUS_PATH: &str = "/run/tiaris-nest-pxe/status.json";
+/// Refresh an unchanged active PXE discovery document once its `received_at`
+/// heartbeat is at least this old. Well below `tiaris-nest-pxe`'s 300 s
+/// `MAX_AGE` so idle appliances never report `inventory_stale`.
+const HEARTBEAT_REFRESH_INTERVAL_SECONDS: i64 = 100;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Desired {
@@ -61,19 +65,53 @@ pub fn persist(
     )
 }
 
+pub async fn persist_async(
+    state: &AppState,
+    desired: Option<Desired>,
+    bootloader_filename: String,
+) -> Result<()> {
+    if !crate::appliance::is_managed_appliance() {
+        return Ok(());
+    }
+    let state_path = state.config.manage.state_path.clone();
+    tokio::task::spawn_blocking(move || {
+        persist_at(&state_path, desired.as_ref(), &bootloader_filename)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("join PXE discovery write: {error}"))?
+}
+
 fn persist_at(
     state_path: &Path,
     desired: Option<&Desired>,
     bootloader_filename: &str,
 ) -> Result<()> {
+    persist_at_timestamp(
+        state_path,
+        desired,
+        bootloader_filename,
+        Utc::now().timestamp(),
+    )
+}
+
+fn persist_at_timestamp(
+    state_path: &Path,
+    desired: Option<&Desired>,
+    bootloader_filename: &str,
+    now: i64,
+) -> Result<()> {
     let parent = state_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("PXE state directory missing"))?;
     let path = parent.join("pxe-discovery.json");
-    let before = fs::read(&path)
+    let before_meta = fs::symlink_metadata(&path).ok();
+    let before_doc = fs::read(&path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .map(|mut value| value["desired"].take())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let before = before_doc
+        .as_ref()
+        .and_then(|doc| doc.get("desired"))
+        .cloned()
         .unwrap_or_default();
     let mut desired = desired.cloned();
     if let Some(desired) = &mut desired {
@@ -93,7 +131,28 @@ fn persist_at(
             }));
         }
     }
-    let value = json!({"received_at":Utc::now().timestamp(), "desired":desired,
+    let existing_safe = before_meta.as_ref().is_some_and(|meta| {
+        meta.file_type().is_file()
+            && meta.nlink() == 1
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.permissions().mode() & 0o777 == 0o600
+    });
+    if existing_safe {
+        if let Some(doc) = before_doc.as_ref() {
+            let desired_value = serde_json::to_value(&desired)?;
+            let same_content = doc.get("desired") == Some(&desired_value)
+                && doc.get("bootloader_filename").and_then(Value::as_str)
+                    == Some(bootloader_filename);
+            let heartbeat_fresh = desired.is_none()
+                || doc.get("received_at").and_then(Value::as_i64).is_some_and(
+                    |at| at <= now && now - at < HEARTBEAT_REFRESH_INTERVAL_SECONDS,
+                );
+            if same_content && heartbeat_fresh {
+                return Ok(());
+            }
+        }
+    }
+    let value = json!({"received_at":now, "desired":desired,
         "bootloader_filename":bootloader_filename});
     let bytes = serde_json::to_vec(&value)?;
     if bytes.len() > 2 * 1024 * 1024 {
@@ -124,6 +183,10 @@ fn persist_at(
 /// A retired Nest gets no document any more, so nothing else would stop it.
 pub fn withdraw(state: &AppState) -> Result<()> {
     persist(state, None, "")
+}
+
+pub async fn withdraw_async(state: &AppState) -> Result<()> {
+    persist_async(state, None, String::new()).await
 }
 
 pub fn status() -> Value {
@@ -291,5 +354,38 @@ mod tests {
         assert!(read_status(&path, 146).is_none());
         assert!(read_status(&path, 99).is_none());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unchanged_inventory_coalesces_heartbeat_writes_under_max_age() {
+        let directory = directory();
+        let state = directory.join("manage-state.json");
+        let path = directory.join("pxe-discovery.json");
+        let doc = document(true);
+        persist_at_timestamp(&state, Some(&doc), "snponly.efi", 1_000).unwrap();
+        let first_ino = fs::metadata(&path).unwrap().ino();
+        // Within HEARTBEAT_REFRESH_INTERVAL_SECONDS: unchanged content skips rewrite.
+        persist_at_timestamp(&state, Some(&doc), "snponly.efi", 1_060).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), first_ino);
+        assert_eq!(written(&directory)["received_at"], 1_000);
+        // Once due (>= 100 s): heartbeat is refreshed so supervisor stays fresh (< 300 s).
+        persist_at_timestamp(&state, Some(&doc), "snponly.efi", 1_100).unwrap();
+        let refreshed_ino = fs::metadata(&path).unwrap().ino();
+        assert_ne!(refreshed_ino, first_ino);
+        assert_eq!(written(&directory)["received_at"], 1_100);
+        // Content change writes immediately even within the heartbeat window.
+        persist_at_timestamp(&state, Some(&doc), "ipxe.efi", 1_105).unwrap();
+        let changed_ino = fs::metadata(&path).unwrap().ino();
+        assert_ne!(changed_ino, refreshed_ino);
+        assert_eq!(written(&directory)["bootloader_filename"], "ipxe.efi");
+        // Withdrawal writes immediately.
+        persist_at_timestamp(&state, None, "", 1_106).unwrap();
+        let withdrawn_ino = fs::metadata(&path).unwrap().ino();
+        assert_ne!(withdrawn_ino, changed_ino);
+        assert!(written(&directory)["desired"].is_null());
+        // Repeated withdrawal when already withdrawn skips redundant rewrite.
+        persist_at_timestamp(&state, None, "", 1_136).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), withdrawn_ino);
+        fs::remove_dir_all(directory).unwrap();
     }
 }
