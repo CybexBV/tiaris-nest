@@ -680,6 +680,13 @@ impl Admission {
                 bytes: 0,
             });
         }
+        // Never admit or claim a real build while an advisory background scan
+        // (`vulnix`) still holds a lease. The worker cancels the scan under a
+        // pending-build guard, waits for the lease to drop, and resamples fresh
+        // memory before claiming the job.
+        if !state.background_cancellations.is_empty() {
+            return None;
+        }
         if state.count == 0 {
             state.baseline_used = used;
         }
@@ -832,7 +839,10 @@ mod tests {
         drop(claimed);
         drop(build_lease);
         assert!(!admission.has_claimed_builds());
-        // On a host with ample headroom, background work still never consumes a build slot.
+        // Even on a host with ample headroom, build admission waits for active
+        // background scans to drain before claiming a build, then admits cleanly
+        // once the background lease drops (without background work ever holding
+        // a build slot).
         let roomy = Snapshot {
             guest_total_bytes: Some(16 * GIB),
             guest_available_bytes: Some(12 * GIB),
@@ -841,10 +851,13 @@ mod tests {
         let roomy_bg = admission
             .try_sample_background(&config, 3 * GIB, &roomy)
             .unwrap();
-        let roomy_build = admission.try_sample(&config, &roomy).unwrap();
-        let roomy_claimed = admission.begin_claimed_build();
+        assert!(admission.try_sample(&config, &roomy).is_none());
+        let roomy_pending = admission.begin_pending_build();
         assert!(roomy_bg.cancellation().is_cancelled());
         drop(roomy_bg);
+        let roomy_build = admission.try_sample(&config, &roomy).unwrap();
+        let roomy_claimed = admission.begin_claimed_build();
+        drop(roomy_pending);
         drop(roomy_claimed);
         drop(roomy_build);
         // Low memory or high pressure defers background work.

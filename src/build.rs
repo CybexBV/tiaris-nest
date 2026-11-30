@@ -303,32 +303,33 @@ async fn worker_loop(state: AppState, worker_index: usize) {
         };
         let Some(_memory_lease) = state.build_admission.try_acquire(&state.config.build) else {
             drop(_maintenance_lease);
-            if state.build_admission.has_background_reservations()
-                && matches!(db::active_build_job_count(&state.db).await, Ok(n) if n > 0)
-            {
+            if matches!(db::active_build_job_count(&state.db).await, Ok(n) if n > 0) {
                 if pending_build.is_none() {
                     pending_build = Some(state.build_admission.begin_pending_build());
                 }
-                let drained = state
-                    .build_admission
-                    .wait_for_background_yield(Duration::from_secs(5))
-                    .await;
-                if drained {
-                    continue;
+                if state.build_admission.has_background_reservations() {
+                    let drained = state
+                        .build_admission
+                        .wait_for_background_yield(Duration::from_secs(5))
+                        .await;
+                    if drained {
+                        continue;
+                    }
                 }
+                // Keep `pending_build` held while build jobs remain queued so
+                // advisory scans cannot restart between retries; never claim a
+                // job until the scan has drained and a fresh memory sample passes.
+                sleep(Duration::from_secs(2)).await;
+                continue;
             }
             pending_build = None;
             sleep(Duration::from_secs(2)).await;
             continue;
         };
-        pending_build = None;
         match db::claim_next_build_job(&state.db).await {
             Ok(Some(job)) => {
                 let _claimed_build = state.build_admission.begin_claimed_build();
-                state
-                    .build_admission
-                    .wait_for_background_yield(Duration::from_secs(5))
-                    .await;
+                pending_build = None;
                 claim_failures = 0;
                 let job_id = job.id;
                 info!(job_id, worker_index, "claimed Nest build job");
@@ -362,6 +363,7 @@ async fn worker_loop(state: AppState, worker_index: usize) {
             Ok(None) => {
                 drop(_maintenance_lease);
                 drop(_memory_lease);
+                pending_build = None;
                 claim_failures = 0;
                 tokio::select! {
                     () = sleep(Duration::from_secs(2)) => {}
@@ -371,6 +373,7 @@ async fn worker_loop(state: AppState, worker_index: usize) {
             Err(err) => {
                 drop(_maintenance_lease);
                 drop(_memory_lease);
+                pending_build = None;
                 claim_failures = claim_failures.saturating_add(1);
                 let delay = (5u64 << claim_failures.saturating_sub(1).min(5)).min(120);
                 warn!(error = %err, worker_index, retry_in_seconds = delay, "failed to claim Nest build job");

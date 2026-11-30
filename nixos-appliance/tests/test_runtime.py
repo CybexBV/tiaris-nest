@@ -1456,6 +1456,19 @@ class ManageSourceAndExportTests(unittest.TestCase):
                 self.assertEqual([c[:3] for c in nft_calls], [('nft', '-n', 'list'), ('nft', '--check', '-f'), ('nft', '-f', '-')])
                 self.assertFalse((run_dir / 'firewall.nft.json').exists())
 
+                # Post-install verification failure propagates so coturn does not start unguarded.
+                def failing_verify(*args, **kwargs):
+                    if args[:5] == ('nft', '-n', 'list', 'table', 'inet'):
+                        if kwargs.get('check'):
+                            raise subprocess.CalledProcessError(1, args)
+                        return SimpleNamespace(returncode=1, stdout='', stderr='')
+                    return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+                with patch.object(turn, 'command', side_effect=failing_verify):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        turn.install_firewall(addr)
+                self.assertFalse((run_dir / 'firewall.nft.json').exists())
+
                 # Key installation skips writes when keys are unchanged.
                 keys = {'20261130-deadbeef': 'A' * 43}
                 turn.install_keys(keys)

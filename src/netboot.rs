@@ -1204,7 +1204,7 @@ async fn import_bundle_reporting(
     if legacy_staging_root != staging_root && legacy_staging_root.is_dir() {
         let _ = transport::discard_other_partials(&legacy_staging_root, descriptor, &part).await;
     }
-    let existing_partial_bytes = reusable_partial_len(&part, descriptor.size_bytes).await;
+    let existing_partial_bytes = prepare_partial_for_download(&part, descriptor.size_bytes).await?;
     let remaining_download_bytes = descriptor.size_bytes.saturating_sub(existing_partial_bytes);
     let expanded_bytes = expected_expanded_runtime_bytes(descriptor)?;
     if fs::metadata(&staging_root)?.dev() == fs::metadata(&public_root)?.dev() {
@@ -1389,24 +1389,32 @@ async fn download_bundle(
         .map(|_| ())
 }
 
-/// Download `descriptor` into `part`, returning `Some(sha256)` when the entire
-/// file was streamed from byte 0 (so the caller can skip a redundant full-file
-/// re-read), or `None` when resuming or reusing existing bytes.
-async fn reusable_partial_len(part: &Path, expected_size: u64) -> u64 {
-    match tokio_fs::symlink_metadata(part).await {
+/// Validate an existing partial download file, removing an oversized leftover
+/// so its space is reclaimed before the disk-headroom preflight runs.
+async fn prepare_partial_for_download(part: &Path, expected_size: u64) -> Result<u64> {
+    let offset = match tokio_fs::symlink_metadata(part).await {
         Ok(metadata)
             if metadata.file_type().is_file()
                 && metadata.nlink() == 1
                 && metadata.uid() == unsafe { libc::geteuid() }
-                && metadata.permissions().mode() & 0o777 == 0o600
-                && metadata.len() <= expected_size =>
+                && metadata.permissions().mode() & 0o777 == 0o600 =>
         {
             metadata.len()
         }
-        _ => 0,
+        Ok(_) => bail!("workstation netboot partial path is not a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
+    if offset > expected_size {
+        tokio_fs::remove_file(part).await?;
+        return Ok(0);
     }
+    Ok(offset)
 }
 
+/// Download `descriptor` into `part`, returning `Some(sha256)` when the entire
+/// file was streamed from byte 0 (so the caller can skip a redundant full-file
+/// re-read), or `None` when resuming or reusing existing bytes.
 async fn download_bundle_reporting(
     state: &AppState,
     descriptor: &WorkstationNetbootDescriptor,
@@ -1422,23 +1430,7 @@ async fn download_bundle_reporting(
         report,
         ..DownloadProgressCheckpoint::new(Instant::now())
     };
-    let mut offset = match tokio_fs::symlink_metadata(part).await {
-        Ok(metadata)
-            if metadata.file_type().is_file()
-                && metadata.nlink() == 1
-                && metadata.uid() == unsafe { libc::geteuid() }
-                && metadata.permissions().mode() & 0o777 == 0o600 =>
-        {
-            metadata.len()
-        }
-        Ok(_) => bail!("workstation netboot partial path is not a regular file"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(error.into()),
-    };
-    if offset > descriptor.size_bytes {
-        tokio_fs::remove_file(part).await?;
-        offset = 0;
-    }
+    let mut offset = prepare_partial_for_download(part, descriptor.size_bytes).await?;
     if offset == descriptor.size_bytes {
         persist_download_progress(
             &mut progress_checkpoint,
@@ -5352,5 +5344,26 @@ mod tests {
             netboot_staging_dir(&config),
             PathBuf::from("/var/cache/tiaris-nest/netboot-staging")
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_partial_for_download_credits_valid_and_removes_oversized() {
+        let dir = std::env::temp_dir().join(format!(
+            "tiaris-nest-netboot-partial-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("bundle.part");
+        // Valid partial under expected_size returns its length for headroom credit.
+        fs::write(&part, b"12345").unwrap();
+        fs::set_permissions(&part, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(prepare_partial_for_download(&part, 10).await.unwrap(), 5);
+        assert!(part.exists());
+        // Oversized partial is deleted immediately so disk space is freed before preflight.
+        fs::write(&part, b"0123456789abcdef").unwrap();
+        fs::set_permissions(&part, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(prepare_partial_for_download(&part, 10).await.unwrap(), 0);
+        assert!(!part.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
