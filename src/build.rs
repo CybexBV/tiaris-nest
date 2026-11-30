@@ -2913,6 +2913,7 @@ async fn run_nix_build(
     }));
     let started = Instant::now();
     let mut last_log_update = Instant::now();
+    let mut last_logs_sent: Option<String> = None;
     let mut last_progress_sent: Option<(i32, String)> = None;
     let outcome = loop {
         match db::build_job_cancel_requested(pool, job.id).await {
@@ -2956,12 +2957,16 @@ async fn run_nix_build(
             };
         }
         if last_log_update.elapsed() >= Duration::from_secs(5) {
-            if let Err(err) = db::update_build_job_logs(pool, job.id, &log.snapshot().await).await {
-                warn!(
-                    error = %safe_error(&err.into()),
-                    job_id = job.id,
-                    "could not persist Nest build logs; build supervision will retry"
-                );
+            let log_snapshot = log.snapshot().await;
+            if last_logs_sent.as_deref() != Some(log_snapshot.as_str()) {
+                match db::update_build_job_logs(pool, job.id, &log_snapshot).await {
+                    Ok(()) => last_logs_sent = Some(log_snapshot),
+                    Err(err) => warn!(
+                        error = %safe_error(&err.into()),
+                        job_id = job.id,
+                        "could not persist Nest build logs; build supervision will retry"
+                    ),
+                }
             }
             let update = progress
                 .lock()

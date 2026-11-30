@@ -200,7 +200,7 @@ async fn run_server(
     tiaris_nest::console_status::spawn(state.clone());
     tiaris_nest::activity::spawn(state.clone());
     tiaris_nest::resources::spawn(
-        state.db.clone(),
+        state.clone(),
         resources_evidence_path(&state.config.paths.data_dir),
     );
     db::spawn_maintenance(state.db.clone(), state.config.paths.database_path.clone());

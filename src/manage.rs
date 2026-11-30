@@ -2652,7 +2652,11 @@ async fn sync_profiles(
     profiles: &[ManagedBootProfile],
     profiles_complete: bool,
 ) -> Result<()> {
-    clear_synced_default_profiles(tx).await?;
+    let desired_default = profiles
+        .iter()
+        .find(|profile| profile.is_default)
+        .map(|profile| profile.id.as_str());
+    clear_synced_default_profiles(tx, desired_default).await?;
 
     let desired: HashSet<String> = profiles.iter().map(|profile| profile.id.clone()).collect();
     for profile in profiles {
@@ -2665,22 +2669,41 @@ async fn sync_profiles(
                 .fetch_optional(&mut **tx)
                 .await?;
         let raw_script = clean_optional(profile.raw_script.clone());
+        let name = profile.name.trim();
+        let profile_type = profile_type.as_str();
+        let enabled = bool_to_i64(profile.enabled);
+        let is_default = bool_to_i64(profile.is_default);
+        let one_time = bool_to_i64(profile.one_time);
         if let Some(id) = existing {
             sqlx::query(
                 "UPDATE boot_profiles
                  SET name = ?, description = ?, profile_type = ?, enabled = ?,
                      is_default = ?, one_time = ?, raw_script = ?, updated_at = ?
-                 WHERE id = ?",
+                 WHERE id = ?
+                   AND (name IS NOT ?
+                        OR description IS NOT ?
+                        OR profile_type IS NOT ?
+                        OR enabled IS NOT ?
+                        OR is_default IS NOT ?
+                        OR one_time IS NOT ?
+                        OR raw_script IS NOT ?)",
             )
-            .bind(profile.name.trim())
+            .bind(name)
             .bind(&profile.description)
-            .bind(profile_type.as_str())
-            .bind(bool_to_i64(profile.enabled))
-            .bind(bool_to_i64(profile.is_default))
-            .bind(bool_to_i64(profile.one_time))
-            .bind(raw_script)
+            .bind(profile_type)
+            .bind(enabled)
+            .bind(is_default)
+            .bind(one_time)
+            .bind(&raw_script)
             .bind(&now)
             .bind(id)
+            .bind(name)
+            .bind(&profile.description)
+            .bind(profile_type)
+            .bind(enabled)
+            .bind(is_default)
+            .bind(one_time)
+            .bind(&raw_script)
             .execute(&mut **tx)
             .await?;
         } else {
@@ -2691,12 +2714,12 @@ async fn sync_profiles(
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&profile.id)
-            .bind(profile.name.trim())
+            .bind(name)
             .bind(&profile.description)
-            .bind(profile_type.as_str())
-            .bind(bool_to_i64(profile.enabled))
-            .bind(bool_to_i64(profile.is_default))
-            .bind(bool_to_i64(profile.one_time))
+            .bind(profile_type)
+            .bind(enabled)
+            .bind(is_default)
+            .bind(one_time)
             .bind(raw_script)
             .bind(&now)
             .bind(&now)
@@ -2740,10 +2763,28 @@ async fn sync_deleted_profiles(
     Ok(())
 }
 
-async fn clear_synced_default_profiles(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
-    sqlx::query("UPDATE boot_profiles SET is_default = 0")
-        .execute(&mut **tx)
-        .await?;
+async fn clear_synced_default_profiles(
+    tx: &mut Transaction<'_, Sqlite>,
+    keep_managed_profile_id: Option<&str>,
+) -> Result<()> {
+    match keep_managed_profile_id {
+        Some(managed_id) => {
+            sqlx::query(
+                "UPDATE boot_profiles
+                 SET is_default = 0
+                 WHERE is_default != 0
+                   AND (managed_profile_id IS NULL OR managed_profile_id <> ?)",
+            )
+            .bind(managed_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        None => {
+            sqlx::query("UPDATE boot_profiles SET is_default = 0 WHERE is_default != 0")
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
     Ok(())
 }
 
@@ -2821,6 +2862,9 @@ async fn sync_clients(
             .await?;
         }
         if let Some(id) = existing {
+            let hostname = clean_optional(client.hostname.clone());
+            let managed_device_id = clean_optional(client.managed_device_id.clone());
+            let reinstall_request_id = clean_optional(client.reinstall_request_id.clone());
             sqlx::query(
                 "UPDATE devices
                  SET managed_client_id = ?, mac = ?, hostname = ?,
@@ -2833,11 +2877,22 @@ async fn sync_clients(
                      END,
                      one_time_profile_id = ?,
                      managed_device_id = ?, reinstall_request_id = ?, updated_at = ?
-                 WHERE id = ?",
+                 WHERE id = ?
+                   AND (managed_client_id IS NOT ?
+                        OR mac IS NOT ?
+                        OR hostname IS NOT ?
+                        OR serial_number IS NOT COALESCE(?, serial_number)
+                        OR last_seen_at IS NOT COALESCE(?, last_seen_at)
+                        OR notes IS NOT ?
+                        OR tags IS NOT ?
+                        OR default_profile_id IS NOT ?
+                        OR one_time_profile_id IS NOT ?
+                        OR managed_device_id IS NOT ?
+                        OR reinstall_request_id IS NOT ?)",
             )
             .bind(&client.id)
             .bind(&mac)
-            .bind(clean_optional(client.hostname.clone()))
+            .bind(&hostname)
             .bind(&serial_number)
             .bind(&client.last_seen_at)
             .bind(&client.notes)
@@ -2845,10 +2900,21 @@ async fn sync_clients(
             .bind(default_profile_id)
             .bind(one_time_profile_id)
             .bind(one_time_profile_id)
-            .bind(clean_optional(client.managed_device_id.clone()))
-            .bind(clean_optional(client.reinstall_request_id.clone()))
+            .bind(&managed_device_id)
+            .bind(&reinstall_request_id)
             .bind(&now)
             .bind(id)
+            .bind(&client.id)
+            .bind(&mac)
+            .bind(&hostname)
+            .bind(&serial_number)
+            .bind(&client.last_seen_at)
+            .bind(&client.notes)
+            .bind(&tags)
+            .bind(default_profile_id)
+            .bind(one_time_profile_id)
+            .bind(&managed_device_id)
+            .bind(&reinstall_request_id)
             .execute(&mut **tx)
             .await?;
         } else {

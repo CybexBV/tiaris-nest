@@ -319,54 +319,75 @@ pub(crate) fn job_peaks(id: i64) -> Vec<PhasePeak> {
         .collect()
 }
 
-pub fn spawn(pool: sqlx::SqlitePool, evidence_path: PathBuf) {
+pub fn spawn(state: crate::AppState, evidence_path: PathBuf) {
     tokio::spawn(async move {
+        const RESTART_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+        let pool = state.db;
+        let admission = state.build_admission;
         let mut last_full = Instant::now() - Duration::from_secs(30);
+        let mut last_restart_check: Option<Instant> = None;
         let mut restarts = None;
+        let mut saw_running_builds = false;
         loop {
             let full_sample = last_full.elapsed() >= Duration::from_secs(30);
-            let mut snapshot = if last_full.elapsed() >= Duration::from_secs(30) {
+            let builds_active = admission.has_claimed_builds() || saw_running_builds;
+            if !full_sample && !builds_active {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            let mut snapshot = if full_sample {
                 last_full = Instant::now();
-                let mut cmd = tokio::process::Command::new("systemctl");
-                cmd.args([
-                    "show",
-                    "tiaris-nest.service",
-                    "--property=NRestarts",
-                    "--value",
-                ]);
-                restarts = crate::subprocess::run_bounded_command(
-                    cmd,
-                    Duration::from_secs(2),
-                    64,
-                    1024,
-                    "service restart count",
-                )
-                .await
-                .ok()
-                .filter(|out| out.status.success())
-                .and_then(|out| String::from_utf8(out.stdout).ok())
-                .and_then(|s| s.trim().parse().ok());
+                if last_restart_check
+                    .is_none_or(|checked| checked.elapsed() >= RESTART_CHECK_INTERVAL)
+                {
+                    last_restart_check = Some(Instant::now());
+                    let mut cmd = tokio::process::Command::new("systemctl");
+                    cmd.args([
+                        "show",
+                        "tiaris-nest.service",
+                        "--property=NRestarts",
+                        "--value",
+                    ]);
+                    restarts = crate::subprocess::run_bounded_command(
+                        cmd,
+                        Duration::from_secs(2),
+                        64,
+                        1024,
+                        "service restart count",
+                    )
+                    .await
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .and_then(|out| String::from_utf8(out.stdout).ok())
+                    .and_then(|s| s.trim().parse().ok());
+                }
                 tokio::task::spawn_blocking(sample)
                     .await
                     .unwrap_or_default()
             } else {
-                // smaps_rollup is sampled only once per reporting interval.
-                let mut next = memory_snapshot();
-                let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+                // smaps_rollup is sampled only once per reporting interval;
+                // active-build 1 s samples still stay off the async runtime.
                 let previous = latest();
-                next.process_rss_bytes = bytes(&status, "VmRSS");
-                next.process_anonymous_bytes = bytes(&status, "RssAnon");
-                next.process_swap_bytes = bytes(&status, "VmSwap");
-                next.process_threads = field(&status, "Threads");
-                next.process_fds = previous.process_fds;
-                next.process_pss_bytes = previous.process_pss_bytes;
-                next.process_start_ticks = previous.process_start_ticks;
-                next
+                tokio::task::spawn_blocking(move || {
+                    let mut next = memory_snapshot();
+                    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+                    next.process_rss_bytes = bytes(&status, "VmRSS");
+                    next.process_anonymous_bytes = bytes(&status, "RssAnon");
+                    next.process_swap_bytes = bytes(&status, "VmSwap");
+                    next.process_threads = field(&status, "Threads");
+                    next.process_fds = previous.process_fds;
+                    next.process_pss_bytes = previous.process_pss_bytes;
+                    next.process_start_ticks = previous.process_start_ticks;
+                    next
+                })
+                .await
+                .unwrap_or_default()
             };
             snapshot.service_restarts = restarts;
             if let Ok(active) = sqlx::query_as::<_, (i64, Option<String>)>(
                 "SELECT id, progress_stage FROM nest_build_jobs WHERE status = 'running' ORDER BY id DESC LIMIT 16")
                 .fetch_all(&pool).await {
+                saw_running_builds = !active.is_empty();
                 let mut phases = PHASES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
                 for (job_id, stage) in active {
                     let phase = stage.unwrap_or_else(|| "preparing".into());
