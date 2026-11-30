@@ -1092,7 +1092,7 @@ pub(super) struct Transport {
 /// Grace period to wait for the slower address family to record its sighting
 /// once the other family already answered unclaimed; prevents a blackholed
 /// IPv6 RA from stalling every poll for a full HTTP timeout.
-const SECOND_FAMILY_POLL_GRACE: Duration = Duration::from_secs(2);
+const SECOND_FAMILY_POLL_GRACE: Duration = Duration::from_secs(3);
 
 impl Transport {
     fn new(origin: &str) -> Result<Self> {
@@ -1116,8 +1116,8 @@ impl Transport {
             )?,
             ipv6: Some(client(
                 IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
+                Duration::from_secs(5),
+                Duration::from_secs(30),
             )?),
         })
     }
