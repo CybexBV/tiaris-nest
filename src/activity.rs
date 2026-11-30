@@ -300,6 +300,45 @@ fn proc_endpoint(value: &str) -> Option<SocketAddr> {
     ))
 }
 
+/// Whether coturn currently holds any active Remote Assistance TURN relay
+/// allocation on `/proc/net/udp` or `/proc/net/udp6` (`RELAY_PORTS`).
+/// Idle coturn only binds its listener port (3478); relay ports are bound
+/// only while a session is open. Unreadable socket tables fail closed.
+fn turn_relay_active() -> std::io::Result<bool> {
+    let ports = crate::assist_turn::RELAY_PORTS;
+    let udp = std::fs::read_to_string("/proc/net/udp")?;
+    if has_turn_relay_socket(&udp, ports) {
+        return Ok(true);
+    }
+    match std::fs::read_to_string("/proc/net/udp6") {
+        Ok(udp6) => Ok(has_turn_relay_socket(&udp6, ports)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn has_turn_relay_socket(table: &str, ports: [u16; 2]) -> bool {
+    let range = ports[0]..=ports[1];
+    table.lines().skip(1).any(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        let Some(local) = fields.next().and_then(proc_endpoint) else {
+            return false;
+        };
+        range.contains(&local.port())
+    })
+}
+
+fn busy_from_turn_check(result: std::io::Result<bool>) -> Option<&'static str> {
+    match result {
+        Ok(true) => Some("remote_assistance"),
+        Ok(false) => None,
+        Err(error) => {
+            warn!(error = %error, "could not inspect TURN relay sockets; treating activity as unknown");
+            Some("activity_unknown")
+        }
+    }
+}
+
 async fn busy_reasons(state: &AppState, now: DateTime<Utc>) -> Vec<&'static str> {
     let mut busy = Vec::new();
     if SERVED.in_flight.load(Ordering::SeqCst) > 0 || SERVED.sending(nginx_clients) {
@@ -315,6 +354,9 @@ async fn busy_reasons(state: &AppState, now: DateTime<Utc>) -> Vec<&'static str>
         Ok(0) => {}
         Ok(_) => busy.push("building_apps"),
         Err(_) => busy.push("activity_unknown"),
+    }
+    if let Some(reason) = busy_from_turn_check(turn_relay_active()) {
+        busy.push(reason);
     }
     busy.dedup();
     busy
@@ -575,6 +617,44 @@ mod tests {
         let now = Utc::now().timestamp();
         idle_since = sample(idle_since, now);
         assert!(idle_since.is_some_and(|since| now - since < QUIET_SECONDS));
+    }
+
+    #[test]
+    fn turn_relay_sockets_detect_active_remote_assistance_and_fail_closed() {
+        let ports = crate::assist_turn::RELAY_PORTS;
+        // 0D96 = 3478 (coturn listener), EE47 = 60999 (below), EE71 = 61041 (above)
+        let idle_udp = "  sl  local_address rem_address   st tx_queue rx_queue
+   0: 0A000001:0D96 00000000:0000 07 00000000:00000000
+   1: 0A000001:EE47 00000000:0000 07 00000000:00000000
+   2: 0A000001:EE71 00000000:0000 07 00000000:00000000
+";
+        assert!(!has_turn_relay_socket(idle_udp, ports));
+
+        // EE48 = 61000 (low edge), EE5C = 61020 (mid), EE70 = 61040 (high edge)
+        for hex_port in ["EE48", "EE5C", "EE70"] {
+            let active = format!(
+                "  sl  local_address rem_address   st\n   0: 0A000001:{hex_port} 00000000:0000 07\n"
+            );
+            assert!(
+                has_turn_relay_socket(&active, ports),
+                "port 0x{hex_port} should mark TURN relay active"
+            );
+        }
+        let active_udp6 =
+            "  sl  local_address                         remote_address                        st
+   0: 0000000000000000FFFF00000A000001:EE5C 00000000000000000000000000000000:0000 07
+";
+        assert!(has_turn_relay_socket(active_udp6, ports));
+
+        assert_eq!(busy_from_turn_check(Ok(false)), None);
+        assert_eq!(busy_from_turn_check(Ok(true)), Some("remote_assistance"));
+        assert_eq!(
+            busy_from_turn_check(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unreadable"
+            ))),
+            Some("activity_unknown")
+        );
     }
 
     #[test]

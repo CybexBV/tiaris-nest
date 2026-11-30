@@ -43,6 +43,7 @@ BUSY_WORDS = {
     'serving_computers': 'it is serving computers',
     'computers_starting': 'computers are starting or installing from it',
     'building_apps': 'it is building apps',
+    'remote_assistance': 'a remote assistance session is open',
     'activity_unknown': 'it could not read its own activity',
 }
 
