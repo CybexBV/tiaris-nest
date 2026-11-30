@@ -538,6 +538,11 @@ impl Drop for BackgroundLease<'_> {
 }
 impl Admission {
     pub(crate) fn try_acquire(&self, config: &crate::config::BuildConfig) -> Option<Lease<'_>> {
+        // Refuse before sampling memory if a background scan still holds a
+        // lease, so retries never admit using a pre-drain memory snapshot.
+        if self.has_background_reservations() {
+            return None;
+        }
         self.try_sample(config, &memory_snapshot())
     }
     pub(crate) fn try_acquire_background(
@@ -657,6 +662,13 @@ impl Admission {
         if state.count >= concurrent_builds {
             return None;
         }
+        // Never admit or claim a build (even for the unsupported-capacity fast
+        // path) while an advisory background scan (`vulnix`) still holds a
+        // lease. The worker cancels the scan under a pending-build guard, waits
+        // for the lease to drop, and resamples fresh memory before claiming.
+        if !state.background_cancellations.is_empty() {
+            return None;
+        }
         let mut capacity = snapshot.guest_total_bytes;
         let mut swap = snapshot.guest_swap_total_bytes;
         for cgroup in [&snapshot.service_cgroup, &snapshot.nix_daemon_cgroup]
@@ -679,13 +691,6 @@ impl Admission {
                 admission: self,
                 bytes: 0,
             });
-        }
-        // Never admit or claim a real build while an advisory background scan
-        // (`vulnix`) still holds a lease. The worker cancels the scan under a
-        // pending-build guard, waits for the lease to drop, and resamples fresh
-        // memory before claiming the job.
-        if !state.background_cancellations.is_empty() {
-            return None;
         }
         if state.count == 0 {
             state.baseline_used = used;
@@ -860,6 +865,22 @@ mod tests {
         drop(roomy_pending);
         drop(roomy_claimed);
         drop(roomy_build);
+        // Active background scans also block the low-swap/low-RAM capacity
+        // fast-path until the scan yields and releases its lease.
+        let low_swap = Snapshot {
+            guest_total_bytes: Some(8 * GIB),
+            guest_available_bytes: Some(6 * GIB),
+            guest_swap_total_bytes: Some(0),
+            ..Default::default()
+        };
+        let low_swap_bg = admission
+            .try_sample_background(&config, 3 * GIB, &low_swap)
+            .unwrap();
+        assert!(admission.try_sample(&config, &low_swap).is_none());
+        drop(low_swap_bg);
+        let low_swap_lease = admission.try_sample(&config, &low_swap).unwrap();
+        assert_eq!(low_swap_lease.bytes, 0);
+        drop(low_swap_lease);
         // Low memory or high pressure defers background work.
         sample.guest_available_bytes = Some(4 * GIB);
         assert!(
