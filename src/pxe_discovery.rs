@@ -149,6 +149,7 @@ fn persist_at_timestamp(
                     .and_then(Value::as_i64)
                     .is_some_and(|at| at <= now && now - at < HEARTBEAT_REFRESH_INTERVAL_SECONDS);
             if same_content && heartbeat_fresh {
+                crate::state_files::ensure_parent_dir_synced(parent)?;
                 return Ok(());
             }
         }
@@ -171,7 +172,7 @@ fn persist_at_timestamp(
         fs::rename(&temporary, &path)?;
         // The rename itself must survive a power cut: a withdrawal that came
         // back as the older document would answer network starts again.
-        fs::File::open(parent)?.sync_all()?;
+        crate::state_files::sync_parent_dir(parent)?;
         Ok(())
     })();
     if result.is_err() {

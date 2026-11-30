@@ -1100,44 +1100,57 @@ pub async fn refresh_boot_config(state: &AppState) -> bool {
     }
     let asked = Instant::now();
     let deadline = asked + BOOT_CONFIG_REFRESH_WAIT;
-    let Ok(mut newest) =
-        tokio::time::timeout(BOOT_CONFIG_REFRESH_WAIT, BOOT_CONFIG_SYNC.lock()).await
-    else {
-        return false;
-    };
-    // Another boot, or the regular sync, asked after this one arrived.
-    if newest.is_some_and(|started| started >= asked) {
-        return true;
-    }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return false;
-    }
-    let Ok(managed) = load_managed_identity_from_config(&state.config) else {
-        return false;
-    };
-    if require_activated_identity(&managed).is_err() {
-        return false;
-    }
-    let started = Instant::now();
-    let config = match tokio::time::timeout(remaining, fetch_boot_config(state, &managed)).await {
-        Ok(Ok(config)) => config,
-        Ok(Err(error)) => {
-            debug!(error = %safe_error(&error), "could not refresh the boot configuration for a network boot");
+    let state = state.clone();
+    // Run the lock-guarded fetch and blocking state writes in a spawned task so
+    // dropping the HTTP request future (client disconnect or caller timeout)
+    // cannot release `BOOT_CONFIG_SYNC` while `boot_machines` or
+    // `pxe_discovery` is still writing.
+    let handle = tokio::spawn(async move {
+        let lock_wait = deadline.saturating_duration_since(Instant::now());
+        let Ok(mut newest) = tokio::time::timeout(lock_wait, BOOT_CONFIG_SYNC.lock()).await else {
+            return false;
+        };
+        // Another boot, or the regular sync, asked after this one arrived.
+        if newest.is_some_and(|started| started >= asked) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return false;
         }
-        Err(_) => return false,
-    };
-    match apply_boot_config(state, &config).await {
-        Ok(()) => {
-            *newest = Some(started);
-            true
+        let Ok(managed) = load_managed_identity_from_config(&state.config) else {
+            return false;
+        };
+        if require_activated_identity(&managed).is_err() {
+            return false;
         }
-        Err(error) => {
-            warn!(error = %safe_error(&error), "could not apply the boot configuration refreshed for a network boot");
-            false
+        let started = Instant::now();
+        let config = match tokio::time::timeout(remaining, fetch_boot_config(&state, &managed))
+            .await
+        {
+            Ok(Ok(config)) => config,
+            Ok(Err(error)) => {
+                debug!(error = %safe_error(&error), "could not refresh the boot configuration for a network boot");
+                return false;
+            }
+            Err(_) => return false,
+        };
+        match apply_boot_config(&state, &config).await {
+            Ok(()) => {
+                *newest = Some(started);
+                true
+            }
+            Err(error) => {
+                warn!(error = %safe_error(&error), "could not apply the boot configuration refreshed for a network boot");
+                false
+            }
         }
-    }
+    });
+    tokio::time::timeout(BOOT_CONFIG_REFRESH_WAIT, handle)
+        .await
+        .ok()
+        .and_then(|joined| joined.ok())
+        .unwrap_or(false)
 }
 
 fn retain_sync_failure(
@@ -3127,8 +3140,7 @@ async fn ensure_managed_build_wallpaper(
         "/v1/agent/devices/{device_id}/blueprint-wallpapers/{}?blueprint_revision_id={}",
         asset.id, asset.blueprint_revision_id
     );
-    let mut response = signed_request(state, managed, Method::GET, &path_and_query, Vec::new())
-        .await?
+    let mut response = signed_binary_request(state, managed, Method::GET, &path_and_query)?
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await
@@ -3173,7 +3185,41 @@ async fn signed_request_for_config(
     })
 }
 
+fn signed_binary_request(
+    state: &AppState,
+    managed: &ManagedState,
+    method: Method,
+    path: &str,
+) -> Result<reqwest::RequestBuilder> {
+    signed_request_with_client(
+        http_binary_client_for_config(&state.config)?,
+        &state.config,
+        managed,
+        method,
+        path,
+        &sha256_hex([]),
+    )
+}
+
 fn signed_request_with_digest(
+    config: &AppConfig,
+    managed: &ManagedState,
+    method: Method,
+    path: &str,
+    body_sha256: &str,
+) -> Result<reqwest::RequestBuilder> {
+    signed_request_with_client(
+        http_client_for_config(config)?,
+        config,
+        managed,
+        method,
+        path,
+        body_sha256,
+    )
+}
+
+fn signed_request_with_client(
+    client: Client,
     config: &AppConfig,
     managed: &ManagedState,
     method: Method,
@@ -3194,7 +3240,7 @@ fn signed_request_with_digest(
         body_sha256,
     );
     let signature = URL_SAFE_NO_PAD.encode(signing.sign(canonical.as_bytes()).to_bytes());
-    Ok(http_client_for_config(config)?
+    Ok(client
         .request(method, endpoint)
         .header("x-tiaris-organization", organization_header(config)?)
         .header("x-tiaris-device-id", device_id)
@@ -3479,6 +3525,9 @@ fn write_secure_json_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     #[cfg(unix)]
     if crate::state_files::regular_file_matches(path, bytes, 0o600) {
+        if let Some(parent) = path.parent() {
+            crate::state_files::ensure_parent_dir_synced(parent)?;
+        }
         return Ok(());
     }
     let tmp = secure_json_tmp_path(path)?;
@@ -3542,10 +3591,7 @@ fn write_secure_json_bytes_via_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Res
 #[cfg(unix)]
 fn sync_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        let dir = fs::File::open(parent)
-            .with_context(|| format!("failed to open directory {}", parent.display()))?;
-        dir.sync_all()
-            .with_context(|| format!("failed to sync directory {}", parent.display()))?;
+        crate::state_files::sync_parent_dir(parent)?;
     }
     Ok(())
 }
@@ -3654,26 +3700,42 @@ fn append_bounded_response_chunk_with_limit(
 }
 
 fn http_client_for_config(config: &AppConfig) -> Result<Client> {
+    cached_http_client(config, true)
+}
+
+/// Separate client with automatic decompression disabled for signed binary
+/// downloads (such as Blueprint wallpapers) so raw verified bytes are never
+/// silently gzip-decoded.
+fn http_binary_client_for_config(config: &AppConfig) -> Result<Client> {
+    cached_http_client(config, false)
+}
+
+fn cached_http_client(config: &AppConfig, allow_gzip: bool) -> Result<Client> {
     let timeout_seconds = bounded_http_timeout_seconds(config.manage.http_timeout_seconds);
-    static CLIENTS: OnceLock<Mutex<BTreeMap<u64, Client>>> = OnceLock::new();
+    let key = (timeout_seconds, allow_gzip);
+    static CLIENTS: OnceLock<Mutex<BTreeMap<(u64, bool), Client>>> = OnceLock::new();
     let cache = CLIENTS.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some(client) = guard.get(&timeout_seconds) {
+        if let Some(client) = guard.get(&key) {
             return Ok(client.clone());
         }
     }
     let timeout = Duration::from_secs(timeout_seconds);
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(10)))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if !allow_gzip {
+        builder = builder.no_gzip();
+    }
+    let client = builder
         .build()
         .context("failed to build managed HTTP client")?;
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 16 {
             guard.clear();
         }
-        guard.insert(timeout_seconds, client.clone());
+        guard.insert(key, client.clone());
     }
     Ok(client)
 }

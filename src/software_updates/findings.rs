@@ -1048,6 +1048,9 @@ async fn scan(
                 .build_admission
                 .try_acquire_background(&state.config.build, VULNIX_RESERVE_BYTES)
             else {
+                info!(
+                    "deferring software update scan until a build finishes or memory headroom is available"
+                );
                 return Ok(ScanOutcome {
                     release_job_id,
                     result: ScanResult::Deferred,
@@ -1373,12 +1376,14 @@ async fn run_vulnix_cancellable(
     parse_vulnix(&output.stdout)
 }
 
-/// Lowest CPU and idle I/O priority, and a bound on address space. Runs in
-/// the child before exec.
+/// Lowest CPU and idle I/O priority, raised OOM score so the kernel reclaims
+/// advisory scans before core services or builds, and a bound on address space.
+/// Runs in the child before exec.
 fn lower_priority(memory_limit_bytes: u64) {
     const IOPRIO_WHO_PROCESS: libc::c_long = 1;
     const IOPRIO_CLASS_IDLE: libc::c_long = 3;
     const IOPRIO_CLASS_SHIFT: libc::c_long = 13;
+    crate::nix_command::set_child_oom_score_adj(b"300");
     // SAFETY: plain syscalls on the calling process; failures leave the
     // default priority, which is still bounded by time and memory.
     unsafe {

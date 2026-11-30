@@ -2,6 +2,7 @@
 """Reconcile the appliance's LAN-only TURN service from its managed config."""
 import contextlib
 import datetime
+import hashlib
 import ipaddress
 import json
 import os
@@ -145,26 +146,47 @@ def render_firewall(address):
 """
 
 
+def normalize_firewall_listing(text):
+    """Strip live packet/byte counters so an intact table matches its snapshot."""
+    return re.sub(r'\bcounter packets \d+ bytes \d+\b', 'counter', text).strip()
+
+
 def install_firewall(address=None):
-    stamp = RUN / 'firewall.nft'
-    listed = command('nft', 'list', 'table', 'inet', TABLE)
+    stamp = RUN / 'firewall.nft.json'
+    listed = command('nft', '-n', 'list', 'table', 'inet', TABLE)
     existing = listed.returncode == 0
     rendered = render_firewall(address) if address is not None else None
-    rendered_bytes = rendered.encode() if rendered is not None else None
-    if (rendered_bytes is not None and existing
-            and stamp.is_file() and stamp.read_bytes() == rendered_bytes
-            and f'ip daddr != {address} drop' in listed.stdout
-            and 'chain input {' in listed.stdout
-            and 'chain output {' in listed.stdout):
-        return
+    rendered_sha256 = hashlib.sha256(rendered.encode()).hexdigest() if rendered is not None else None
+    if rendered_sha256 is not None and existing and stamp.is_file():
+        try:
+            recorded = json.loads(stamp.read_bytes())
+        except (OSError, ValueError):
+            recorded = None
+        if (isinstance(recorded, dict)
+                and recorded.get('rendered_sha256') == rendered_sha256
+                and isinstance(recorded.get('live_table'), str)
+                and recorded['live_table'] == normalize_firewall_listing(listed.stdout)):
+            return
     rules = f'delete table inet {TABLE}\n' if existing else ''
     if rendered is not None:
         rules += rendered
     if rules:
         command('nft', '--check', '-f', '-', input=rules, check=True)
         command('nft', '-f', '-', input=rules, check=True)
-    if rendered_bytes is not None:
-        write(stamp, rendered_bytes, mode=0o644, group=0)
+    if rendered_sha256 is not None:
+        after = command('nft', '-n', 'list', 'table', 'inet', TABLE)
+        if after.returncode == 0:
+            write(
+                stamp,
+                canonical({
+                    'rendered_sha256': rendered_sha256,
+                    'live_table': normalize_firewall_listing(after.stdout),
+                }),
+                mode=0o644,
+                group=0,
+            )
+        else:
+            stamp.unlink(missing_ok=True)
     else:
         stamp.unlink(missing_ok=True)
 

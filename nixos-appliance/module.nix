@@ -163,6 +163,9 @@ in {
       # Remove legacy netboot download partials on TIARIS_STATE; staging lives
       # on TIARIS_ROOT (/var/cache/tiaris-nest/netboot-staging) instead.
       "R! /var/lib/tiaris-nest/state/agent/netboot/staging"
+      # Remove legacy resource diagnostics snapshot on TIARIS_STATE; runtime
+      # diagnostics live in /run/tiaris-nest/resources.json instead.
+      "r! /var/lib/tiaris-nest/state/agent/resources.json"
       "d /var/cache/tiaris-nest/vulnix 0700 tiaris-nest tiaris-nest -"
       # Remove legacy vulnix cache on TIARIS_STATE; the scanner caches NVD data
       # on TIARIS_ROOT (/var/cache/tiaris-nest/vulnix) instead.

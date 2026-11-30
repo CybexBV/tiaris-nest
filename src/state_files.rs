@@ -18,7 +18,7 @@
 //! Directories are created 0700 and must not be links. Read-modify-write
 //! sequences hold `lock(dir)`, one async lock per directory in this process.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -150,6 +150,45 @@ pub(crate) fn regular_file_matches_owner(
     existing == expected
 }
 
+fn unsynced_dirs() -> &'static Mutex<HashSet<PathBuf>> {
+    static UNSYNCED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    UNSYNCED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Fsync `dir` after an atomic rename and track any failure so subsequent
+/// identical writes cannot skip past an unsynced directory entry.
+pub(crate) fn sync_parent_dir(dir: &Path) -> Result<()> {
+    let result = fs::File::open(dir)
+        .with_context(|| format!("open directory {}", dir.display()))
+        .and_then(|file| {
+            file.sync_all()
+                .with_context(|| format!("sync directory {}", dir.display()))
+        });
+    let mut unsynced = unsynced_dirs().lock().unwrap_or_else(|e| e.into_inner());
+    match &result {
+        Ok(()) => {
+            unsynced.remove(dir);
+        }
+        Err(_) => {
+            unsynced.insert(dir.to_path_buf());
+        }
+    }
+    result
+}
+
+/// Retry directory fsync when a prior rename into `dir` succeeded but its
+/// directory sync failed. Zero syscalls in the normal synced case.
+pub(crate) fn ensure_parent_dir_synced(dir: &Path) -> Result<()> {
+    let needs_sync = unsynced_dirs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(dir);
+    if needs_sync {
+        sync_parent_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// Writes `bytes` as `dir/name` atomically.
 pub(crate) fn write_bytes(dir: &Path, name: &str, bytes: &[u8], max_bytes: u64) -> Result<()> {
     if bytes.len() as u64 > max_bytes {
@@ -158,6 +197,7 @@ pub(crate) fn write_bytes(dir: &Path, name: &str, bytes: &[u8], max_bytes: u64) 
     ensure_dir(dir)?;
     let path = record_path(dir, name)?;
     if regular_file_matches(&path, bytes, 0o600) {
+        ensure_parent_dir_synced(dir)?;
         return Ok(());
     }
     let mut suffix = [0u8; 8];
@@ -174,7 +214,7 @@ pub(crate) fn write_bytes(dir: &Path, name: &str, bytes: &[u8], max_bytes: u64) 
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, &path).with_context(|| format!("replace {}", path.display()))?;
-        fs::File::open(dir)?.sync_all()?;
+        sync_parent_dir(dir)?;
         Ok(())
     })();
     if written.is_err() {
@@ -449,6 +489,32 @@ mod tests {
         // Content change replaces the file.
         write(&dir, "a.json", "test.v1", 1024, &json!({"x": 2})).unwrap();
         assert_ne!(fs::metadata(&path).unwrap().ino(), repaired_ino);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_directory_sync_is_retried_before_skipping_identical_write() {
+        let dir = dir("unsynced-retry");
+        write(&dir, "a.json", "test.v1", 1024, &json!({"x": 1})).unwrap();
+        // Simulate a prior rename whose parent directory fsync failed.
+        unsynced_dirs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dir.clone());
+        assert!(
+            unsynced_dirs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&dir)
+        );
+        // Repeating the identical write must sync the parent dir and clear it.
+        write(&dir, "a.json", "test.v1", 1024, &json!({"x": 1})).unwrap();
+        assert!(
+            !unsynced_dirs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&dir)
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

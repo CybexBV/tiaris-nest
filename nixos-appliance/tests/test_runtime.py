@@ -1386,13 +1386,17 @@ class ManageSourceAndExportTests(unittest.TestCase):
 
             def fake_command(*args, **kwargs):
                 nft_calls.append(args)
-                if args[:4] == ('nft', 'list', 'table', 'inet'):
+                if args[:5] == ('nft', '-n', 'list', 'table', 'inet'):
                     if installed_table['stdout'] is None:
                         return SimpleNamespace(returncode=1, stdout='', stderr='')
                     return SimpleNamespace(returncode=0, stdout=installed_table['stdout'], stderr='')
                 if args[:3] == ('nft', '-f', '-'):
                     rules = kwargs.get('input', '')
-                    installed_table['stdout'] = rules if 'table inet ' in rules else None
+                    installed_table['stdout'] = (
+                        rules.replace('counter drop', 'counter packets 0 bytes 0 drop')
+                        if 'table inet ' in rules
+                        else None
+                    )
                 return SimpleNamespace(returncode=0, stdout='', stderr='')
 
             def fake_write(path, body, **_kwargs):
@@ -1411,23 +1415,46 @@ class ManageSourceAndExportTests(unittest.TestCase):
                 patch.dict(os.environ, {'TIARIS_NEST_TURN_DB_SCHEMA': str(schema)}),
             ):
                 turn.install_firewall(addr)
-                self.assertEqual([c[:2] for c in nft_calls], [('nft', 'list'), ('nft', '--check'), ('nft', '-f')])
-                self.assertTrue((run_dir / 'firewall.nft').is_file())
+                self.assertEqual(
+                    [c[:3] for c in nft_calls],
+                    [('nft', '-n', 'list'), ('nft', '--check', '-f'), ('nft', '-f', '-'), ('nft', '-n', 'list')],
+                )
+                self.assertTrue((run_dir / 'firewall.nft.json').is_file())
 
+                # Live counter increments still match and skip teardown/reinstall.
+                installed_table['stdout'] = installed_table['stdout'].replace(
+                    'counter packets 0 bytes 0 drop',
+                    'counter packets 42 bytes 9001 drop',
+                )
                 nft_calls.clear()
                 turn.install_firewall(addr)
-                self.assertEqual([c[:2] for c in nft_calls], [('nft', 'list')])
+                self.assertEqual([c[:3] for c in nft_calls], [('nft', '-n', 'list')])
 
-                # Changing the IP or stamp forces a rebuild.
+                # Missing even a single live rule forces a full reinstall.
+                installed_table['stdout'] = '\n'.join(
+                    line for line in installed_table['stdout'].splitlines()
+                    if 'ip daddr != @private4' not in line
+                )
+                nft_calls.clear()
+                turn.install_firewall(addr)
+                self.assertEqual(
+                    [c[:3] for c in nft_calls],
+                    [('nft', '-n', 'list'), ('nft', '--check', '-f'), ('nft', '-f', '-'), ('nft', '-n', 'list')],
+                )
+
+                # Changing the IP forces a rebuild.
                 nft_calls.clear()
                 turn.install_firewall(other)
-                self.assertEqual([c[:2] for c in nft_calls], [('nft', 'list'), ('nft', '--check'), ('nft', '-f')])
+                self.assertEqual(
+                    [c[:3] for c in nft_calls],
+                    [('nft', '-n', 'list'), ('nft', '--check', '-f'), ('nft', '-f', '-'), ('nft', '-n', 'list')],
+                )
 
                 # Disabling removes the table and stamp.
                 nft_calls.clear()
                 turn.install_firewall(None)
-                self.assertEqual([c[:2] for c in nft_calls], [('nft', 'list'), ('nft', '--check'), ('nft', '-f')])
-                self.assertFalse((run_dir / 'firewall.nft').exists())
+                self.assertEqual([c[:3] for c in nft_calls], [('nft', '-n', 'list'), ('nft', '--check', '-f'), ('nft', '-f', '-')])
+                self.assertFalse((run_dir / 'firewall.nft.json').exists())
 
                 # Key installation skips writes when keys are unchanged.
                 keys = {'20261130-deadbeef': 'A' * 43}
