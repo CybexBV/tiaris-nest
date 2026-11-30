@@ -20,6 +20,7 @@ mod storage;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
+use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -599,7 +600,7 @@ async fn prepare_verified(
     if let Some(envelope) = retain {
         storage::retain_setup_envelope(&prepared.state_mount, envelope)?;
     }
-    let device_key = SigningKey::generate(&mut OsRng);
+    let device_key = new_signing_key();
     let mut durable = DurableProvisioningState {
         schema: "tiaris.nest.provisioning-state.v1".to_string(),
         session_id: verified.envelope.session_id,
@@ -1232,4 +1233,11 @@ mod tests {
         assert!(reporting.contains("client.poll_plan(provisioning_key)"));
         assert!(reporting.contains("plan.id != failed_plan.id"));
     }
+}
+
+/// A new Ed25519 key from the operating system's random source.
+pub(crate) fn new_signing_key() -> SigningKey {
+    let mut secret = [0u8; 32];
+    OsRng.fill_bytes(&mut secret);
+    SigningKey::from_bytes(&secret)
 }

@@ -1240,7 +1240,7 @@ pub(super) struct Registration {
 impl Registration {
     fn generate() -> Self {
         Self {
-            key: SigningKey::generate(&mut OsRng),
+            key: super::new_signing_key(),
             id: None,
         }
     }
