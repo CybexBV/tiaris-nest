@@ -75,5 +75,8 @@ let
     setupAppliesPreclaimUsbBeforeNetworkd =
       builtins.elem "systemd-networkd.service" setup.systemd.services.tiaris-nest-preclaim-network.before
       && builtins.elem "d /run/systemd/network 0755 root root -" setup.systemd.tmpfiles.rules;
+    setupAcceptsIpv6RaForNearbyClaim =
+      setup.systemd.network.networks."20-tiaris-installer".networkConfig.DHCP == "ipv4"
+      && setup.systemd.network.networks."20-tiaris-installer".networkConfig.IPv6AcceptRA == true;
   };
 in assert builtins.all (value: value) (builtins.attrValues checks); checks

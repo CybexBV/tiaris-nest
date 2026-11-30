@@ -1089,12 +1089,18 @@ pub(super) struct Transport {
     ipv6: Option<reqwest::Client>,
 }
 
+/// Grace period to wait for the slower address family to record its sighting
+/// once the other family already answered unclaimed; prevents a blackholed
+/// IPv6 RA from stalling every poll for a full HTTP timeout.
+const SECOND_FAMILY_POLL_GRACE: Duration = Duration::from_secs(2);
+
 impl Transport {
     fn new(origin: &str) -> Result<Self> {
-        let client = |local: IpAddr| {
+        let client = |local: IpAddr, connect_timeout: Duration, timeout: Duration| {
             reqwest::Client::builder()
                 .redirect(Policy::none())
-                .timeout(Duration::from_secs(30))
+                .connect_timeout(connect_timeout)
+                .timeout(timeout)
                 .https_only(true)
                 .local_address(local)
                 .user_agent(concat!("tiaris-nest-bootstrap/", env!("CARGO_PKG_VERSION")))
@@ -1103,8 +1109,16 @@ impl Transport {
         };
         Ok(Self {
             origin: origin.trim_end_matches('/').to_string(),
-            ipv4: client(IpAddr::V4(Ipv4Addr::UNSPECIFIED))?,
-            ipv6: Some(client(IpAddr::V6(Ipv6Addr::UNSPECIFIED))?),
+            ipv4: client(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+            )?,
+            ipv6: Some(client(
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                Duration::from_secs(3),
+                Duration::from_secs(10),
+            )?),
         })
     }
 
@@ -1157,8 +1171,12 @@ impl Transport {
         let Some(ipv6) = self.ipv6() else {
             return ipv4.await;
         };
-        let (ipv4, ipv6) = tokio::join!(ipv4, self.send(ipv6, &path, key, &body));
-        prefer_answer(ipv4, ipv6)
+        poll_both(
+            ipv4,
+            self.send(ipv6, &path, key, &body),
+            SECOND_FAMILY_POLL_GRACE,
+        )
+        .await
     }
 
     async fn send<B: Serialize>(
@@ -1178,6 +1196,36 @@ impl Transport {
             Some(body),
         )
         .await
+    }
+}
+
+/// Poll both address families concurrently without letting a blackholed second
+/// family stall an answered poll. A `claimed` answer returns at once; an
+/// unclaimed answer gives the other family `grace` to finish its sighting.
+pub(super) async fn poll_both<F4, F6>(ipv4: F4, ipv6: F6, grace: Duration) -> Result<StatusBody>
+where
+    F4: std::future::Future<Output = Result<StatusBody>>,
+    F6: std::future::Future<Output = Result<StatusBody>>,
+{
+    tokio::pin!(ipv4);
+    tokio::pin!(ipv6);
+    tokio::select! {
+        r4 = &mut ipv4 => match r4 {
+            Ok(ans) if ans.state == "claimed" => Ok(ans),
+            Ok(ans) => match tokio::time::timeout(grace, &mut ipv6).await {
+                Ok(r6) => prefer_answer(Ok(ans), r6),
+                Err(_) => Ok(ans),
+            },
+            Err(e4) => prefer_answer(Err(e4), ipv6.await),
+        },
+        r6 = &mut ipv6 => match r6 {
+            Ok(ans) if ans.state == "claimed" => Ok(ans),
+            Ok(ans) => match tokio::time::timeout(grace, &mut ipv4).await {
+                Ok(r4) => prefer_answer(r4, Ok(ans)),
+                Err(_) => Ok(ans),
+            },
+            Err(e6) => prefer_answer(ipv4.await, Err(e6)),
+        },
     }
 }
 

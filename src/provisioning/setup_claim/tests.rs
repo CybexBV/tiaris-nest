@@ -1433,6 +1433,58 @@ fn a_claim_seen_on_either_family_wins() {
 }
 
 #[tokio::test]
+async fn poll_both_bounds_blackholed_ipv6_and_preserves_fallback() {
+    let id = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    let bytes = envelope(session, 30);
+    let waiting = || -> Result<StatusBody> { Ok(status_body(claimable(id))) };
+    let taken = || -> Result<StatusBody> { Ok(status_body(claimed(id, session, &bytes))) };
+
+    // A claimed IPv4 response returns at once without waiting for a stalled IPv6 socket.
+    let started = std::time::Instant::now();
+    let got = poll_both(
+        async { taken() },
+        async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            waiting()
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.state, "claimed");
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // An unclaimed IPv4 response waits at most `grace` for a blackholed IPv6 poll.
+    let started = std::time::Instant::now();
+    let got = poll_both(
+        async { waiting() },
+        async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            waiting()
+        },
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.state, "claimable");
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // When IPv4 fails, IPv6 still wins cleanly.
+    let got = poll_both(
+        async { Err(anyhow::anyhow!("ipv4 unreachable")) },
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            waiting()
+        },
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.state, "claimable");
+}
+
+#[tokio::test]
 async fn a_claim_that_lands_just_before_the_deadline_wins() {
     let id = Uuid::new_v4();
     let session = Uuid::new_v4();

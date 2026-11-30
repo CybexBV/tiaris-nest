@@ -81,7 +81,10 @@ in {
   networking.useDHCP = lib.mkForce false;
   networking.useNetworkd = true;
   systemd.network.enable = true;
-  systemd.network.networks."20-tiaris-installer" = { matchConfig.Name = "en* eth*"; networkConfig = { DHCP = "ipv4"; IPv6AcceptRA = false; }; };
+  # Accept IPv6 Router Advertisements on the Setup ISO so dual-stack schools
+  # can record both IPv4 and IPv6 nearby-claim sightings (installed appliances
+  # and pre-claim static IPv4 stay IPv4-only).
+  systemd.network.networks."20-tiaris-installer" = { matchConfig.Name = "en* eth*"; networkConfig = { DHCP = "ipv4"; IPv6AcceptRA = true; }; };
   services.resolved.enable = true;
   # The bootstrap does not wait for network time: until timesyncd sets the
   # clock, Tiaris's verified HTTPS answers do (src/provisioning/clock.rs).
