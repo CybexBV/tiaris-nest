@@ -41,8 +41,9 @@ DONTNEED or global cache flushing is used. Hash and signature verification still
 read and validate all bytes.
 
 Resource evidence uses `tiaris.nest.resources.v1` in
-`appliance.local_health.resources` and the local `paths.data_dir/resources.json`
-projection. Manage already preserves and exposes this bounded JSON lane in
+`appliance.local_health.resources` and the local `resources.json` projection
+(`/run/tiaris-nest/resources.json` when systemd sets `RUNTIME_DIRECTORY`, or
+`paths.data_dir/resources.json` in standalone and component-fixture runs). Manage already preserves and exposes this bounded JSON lane in
 `appliance_local_health`, so no database migration or protocol negotiation is
 needed. It includes guest available/swap/PSI, process RSS/PSS/anonymous/swap,
 threads/FDs/start identity, service restarts, and separate Nest and nix-daemon

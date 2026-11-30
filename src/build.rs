@@ -301,11 +301,17 @@ async fn worker_loop(state: AppState, worker_index: usize) {
         };
         let Some(_memory_lease) = state.build_admission.try_acquire(&state.config.build) else {
             drop(_maintenance_lease);
+            if state.build_admission.has_background_reservations()
+                && matches!(db::active_build_job_count(&state.db).await, Ok(n) if n > 0)
+            {
+                state.build_admission.cancel_background();
+            }
             sleep(Duration::from_secs(2)).await;
             continue;
         };
         match db::claim_next_build_job(&state.db).await {
             Ok(Some(job)) => {
+                let _claimed_build = state.build_admission.begin_claimed_build();
                 claim_failures = 0;
                 let job_id = job.id;
                 info!(job_id, worker_index, "claimed Nest build job");
@@ -2907,6 +2913,7 @@ async fn run_nix_build(
     }));
     let started = Instant::now();
     let mut last_log_update = Instant::now();
+    let mut last_logs_sent: Option<String> = None;
     let mut last_progress_sent: Option<(i32, String)> = None;
     let outcome = loop {
         match db::build_job_cancel_requested(pool, job.id).await {
@@ -2950,12 +2957,16 @@ async fn run_nix_build(
             };
         }
         if last_log_update.elapsed() >= Duration::from_secs(5) {
-            if let Err(err) = db::update_build_job_logs(pool, job.id, &log.snapshot().await).await {
-                warn!(
-                    error = %safe_error(&err.into()),
-                    job_id = job.id,
-                    "could not persist Nest build logs; build supervision will retry"
-                );
+            let log_snapshot = log.snapshot().await;
+            if last_logs_sent.as_deref() != Some(log_snapshot.as_str()) {
+                match db::update_build_job_logs(pool, job.id, &log_snapshot).await {
+                    Ok(()) => last_logs_sent = Some(log_snapshot),
+                    Err(err) => warn!(
+                        error = %safe_error(&err.into()),
+                        job_id = job.id,
+                        "could not persist Nest build logs; build supervision will retry"
+                    ),
+                }
             }
             let update = progress
                 .lock()

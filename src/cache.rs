@@ -596,6 +596,7 @@ pub async fn import_replica_closure(
         .with_context(|| format!("create cache directory {}", cache_dir.display()))?;
     prepare_quarantine_root(&cache_dir, &quarantine_dir)?;
     let client = reqwest::Client::builder()
+        .no_gzip()
         .connect_timeout(Duration::from_secs(10))
         .build()
         .context("build replica HTTP client")?;
@@ -643,14 +644,20 @@ pub async fn import_replica_closure(
         if file_size > config.build.max_artifact_size_bytes {
             bail!("origin NAR member exceeds max_artifact_size_bytes");
         }
-        let already_present = check_cache_member(
-            &cache_dir,
-            &narinfo.url,
-            file_size,
-            &expected_file_hash,
-            MemberHashes::global(),
-        )
-        .is_ok_and(|member| member.size == file_size && member.sha256 == expected_file_hash);
+        let check_dir = cache_dir.clone();
+        let check_url = narinfo.url.clone();
+        let already_present = task::spawn_blocking(move || {
+            check_cache_member(
+                &check_dir,
+                &check_url,
+                file_size,
+                &expected_file_hash,
+                MemberHashes::global(),
+            )
+            .is_ok_and(|member| member.size == file_size && member.sha256 == expected_file_hash)
+        })
+        .await
+        .context("join replica cache member check")?;
         if !already_present {
             crate::disk::ensure_headroom(&cache_dir, file_size, "Nest replica copy")?;
             fetch_replica_nar(
@@ -1262,6 +1269,9 @@ fn build_closure_manifest_with(
         })
         .transpose()?;
 
+    let (trusted_key_name, trusted_verifying_key) = parse_cache_public_key(trusted_public_key)?;
+    let mut nar_dir: Option<fs::File> = None;
+
     let mut queue = VecDeque::from([root_store_path.to_string()]);
     let mut visited = HashSet::new();
     let mut artifacts = Vec::new();
@@ -1316,15 +1326,20 @@ fn build_closure_manifest_with(
             references.insert(reference.clone());
         }
         narinfo.references = references.into_iter().collect();
-        verify_narinfo_signature(&narinfo, trusted_public_key)?;
+        verify_narinfo_signature_with_key(&narinfo, trusted_key_name, &trusted_verifying_key)?;
         for reference in &narinfo.references {
             if !visited.contains(reference) {
                 queue.push_back(reference.clone());
             }
         }
 
-        let member = check_cache_member(
+        let nar_dir_ref = match nar_dir.as_ref() {
+            Some(dir) => dir,
+            None => nar_dir.insert(open_nar_directory(cache_root)?),
+        };
+        let member = check_cache_member_in_dir(
             cache_root,
+            nar_dir_ref,
             &narinfo.url,
             file_size,
             &expected_file_hash,
@@ -1519,9 +1534,28 @@ fn check_cache_member(
     expected_sha256: &[u8; 32],
     member_hashes: &MemberHashes,
 ) -> Result<CheckedMember> {
+    let nar_dir = open_nar_directory(cache_root)?;
+    check_cache_member_in_dir(
+        cache_root,
+        &nar_dir,
+        relative,
+        expected_size,
+        expected_sha256,
+        member_hashes,
+    )
+}
+
+fn check_cache_member_in_dir(
+    cache_root: &Path,
+    nar_dir: &fs::File,
+    relative: &str,
+    expected_size: u64,
+    expected_sha256: &[u8; 32],
+    member_hashes: &MemberHashes,
+) -> Result<CheckedMember> {
     let filename = validate_nar_url(relative)?;
     let path = cache_root.join("nar").join(filename);
-    let mut file = open_nar_member_at(cache_root, filename)
+    let mut file = open_nar_member_in_dir(nar_dir, filename)
         .with_context(|| format!("open generated NAR {}", path.display()))?;
     let metadata = file
         .metadata()
@@ -1592,6 +1626,10 @@ fn validate_nar_url(relative: &str) -> Result<&str> {
 
 fn open_nar_member_at(cache_root: &Path, filename: &str) -> Result<fs::File> {
     let nar_dir = open_nar_directory(cache_root)?;
+    open_nar_member_in_dir(&nar_dir, filename)
+}
+
+fn open_nar_member_in_dir(nar_dir: &fs::File, filename: &str) -> Result<fs::File> {
     let filename = CString::new(filename).context("NAR filename contained NUL")?;
     let nar_fd = unsafe {
         libc::openat(
@@ -1649,6 +1687,14 @@ pub(crate) fn parse_strong_sha256(value: &str, field: &str) -> Result<[u8; 32]> 
 
 fn verify_narinfo_signature(narinfo: &ParsedNarInfo, public_key: &str) -> Result<()> {
     let (key_name, verifying_key) = parse_cache_public_key(public_key)?;
+    verify_narinfo_signature_with_key(narinfo, key_name, &verifying_key)
+}
+
+fn verify_narinfo_signature_with_key(
+    narinfo: &ParsedNarInfo,
+    key_name: &str,
+    verifying_key: &VerifyingKey,
+) -> Result<()> {
     let nar_hash = encode_nix_base32_sha256(&parse_strong_sha256(&narinfo.nar_hash, "NarHash")?);
     let fingerprint = format!(
         "1;{};sha256:{};{};{}",

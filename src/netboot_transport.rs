@@ -158,6 +158,7 @@ pub(super) async fn discard_other_partials(
 
 pub(super) fn client() -> Result<Client> {
     Ok(Client::builder()
+        .no_gzip()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))

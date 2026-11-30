@@ -133,6 +133,10 @@ struct ManagedState {
 /// How long a confirmed contract outlives failing configuration fetches. Long enough for a Manage deploy or outage,
 /// short enough that a Manage rolled back to an older release is not offered newer capabilities for days.
 const PEER_CONTRACT_MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
+/// Coalesce unchanged peer-contract timestamp refreshes so idle 30-second
+/// syncs do not dirty and fsync `manage-state.json` every round while still
+/// keeping >=23 hours of cross-reboot fallback headroom.
+const PEER_CONTRACT_REFRESH_INTERVAL_SECONDS: i64 = 60 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct PeerContract {
@@ -978,7 +982,7 @@ struct BuildWorkResponse {
 }
 
 async fn probe_build_work(state: &AppState) -> Result<BuildWorkResponse> {
-    let managed = load_managed_state(state)?;
+    let managed = load_managed_identity_from_config(&state.config)?;
     let device_id = managed_device_id(&managed)?;
     let path = format!("/v1/agent/devices/{device_id}/nest/build-work");
     let response = signed_request(state, &managed, Method::GET, &path, Vec::new())
@@ -1014,7 +1018,7 @@ async fn sync_once_with_outcome(state: &AppState) -> Result<SyncOnceReport> {
             None
         }
     };
-    if let Err(error) = save_managed_state(state, &managed) {
+    if let Err(error) = save_managed_state_async(state, &managed).await {
         retain_sync_failure(&mut first_failure, "managed state persistence", error);
     }
     if let Some(error) = first_failure {
@@ -1030,7 +1034,7 @@ async fn sync_boot_foundation(state: &AppState, managed: &mut ManagedState) -> R
     match has_unreported_known_profile_events(&state.db, managed.last_reported_event_id).await {
         Ok(true) => match report_boot_state(state, managed).await {
             Ok(()) => {
-                if let Err(error) = save_managed_state(state, managed) {
+                if let Err(error) = save_managed_state_async(state, managed).await {
                     retain_sync_failure(&mut first_failure, "boot event cursor save", error);
                 }
             }
@@ -1056,7 +1060,7 @@ async fn sync_boot_foundation(state: &AppState, managed: &mut ManagedState) -> R
                     if let Err(error) = crate::assist_turn::withdraw(&state.config.paths.data_dir) {
                         warn!(error = %safe_error(&error), "could not withdraw TURN from a retired Nest");
                     }
-                    if let Err(error) = crate::pxe_discovery::withdraw(state) {
+                    if let Err(error) = crate::pxe_discovery::withdraw_async(state).await {
                         warn!(error = %safe_error(&error), "could not withdraw PXE discovery of a retired Nest");
                     }
                 }
@@ -1070,7 +1074,7 @@ async fn sync_boot_foundation(state: &AppState, managed: &mut ManagedState) -> R
     }
     match report_boot_state(state, managed).await {
         Ok(()) => {
-            if let Err(error) = save_managed_state(state, managed) {
+            if let Err(error) = save_managed_state_async(state, managed).await {
                 retain_sync_failure(&mut first_failure, "boot event cursor save", error);
             }
         }
@@ -1095,6 +1099,7 @@ pub async fn refresh_boot_config(state: &AppState) -> bool {
         return false;
     }
     let asked = Instant::now();
+    let deadline = asked + BOOT_CONFIG_REFRESH_WAIT;
     let Ok(mut newest) =
         tokio::time::timeout(BOOT_CONFIG_REFRESH_WAIT, BOOT_CONFIG_SYNC.lock()).await
     else {
@@ -1104,19 +1109,18 @@ pub async fn refresh_boot_config(state: &AppState) -> bool {
     if newest.is_some_and(|started| started >= asked) {
         return true;
     }
-    let Ok(managed) = load_managed_state(state) else {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    let Ok(managed) = load_managed_identity_from_config(&state.config) else {
         return false;
     };
     if require_activated_identity(&managed).is_err() {
         return false;
     }
     let started = Instant::now();
-    let config = match tokio::time::timeout(
-        BOOT_CONFIG_REFRESH_WAIT,
-        fetch_boot_config(state, &managed),
-    )
-    .await
-    {
+    let config = match tokio::time::timeout(remaining, fetch_boot_config(state, &managed)).await {
         Ok(Ok(config)) => config,
         Ok(Err(error)) => {
             debug!(error = %safe_error(&error), "could not refresh the boot configuration for a network boot");
@@ -1326,8 +1330,15 @@ async fn sync_nest_foundation(
                     .is_some(),
                 report_protocol: negotiated_report_protocol(desired.compatibility.as_ref()),
             };
-            managed.last_peer_contract = Some(peer);
-            managed.last_peer_contract_at = Some(Utc::now().timestamp());
+            let now = Utc::now().timestamp();
+            let contract_changed = managed.last_peer_contract != Some(peer);
+            let refresh_due = managed
+                .last_peer_contract_at
+                .is_none_or(|at| now < at || now - at >= PEER_CONTRACT_REFRESH_INTERVAL_SECONDS);
+            if contract_changed || refresh_due {
+                managed.last_peer_contract = Some(peer);
+                managed.last_peer_contract_at = Some(now);
+            }
             apply_nest_desired(state, managed, desired, &mut first_failure).await;
             peer
         }
@@ -1399,6 +1410,12 @@ fn peer_contract_after_failed_fetch(
         runtime_epoch: false,
         report_protocol: TIARIS_COMPONENT_PROTOCOL_VERSION,
     })
+}
+
+async fn store_update_schedule_async(policy: Option<Value>, supported: bool) -> Result<()> {
+    tokio::task::spawn_blocking(move || store_update_schedule(policy, supported))
+        .await
+        .context("join appliance update schedule write")?
 }
 
 fn store_update_schedule(policy: Option<Value>, supported: bool) -> Result<()> {
@@ -1508,7 +1525,8 @@ async fn apply_nest_desired(
     }
 
     if let Err(error) =
-        store_update_schedule(desired.update_schedule, desired.update_schedule_supported)
+        store_update_schedule_async(desired.update_schedule, desired.update_schedule_supported)
+            .await
     {
         retain_sync_failure(first_failure, "appliance update schedule", error);
     }
@@ -1982,14 +2000,21 @@ async fn report_nest_state(
         &body,
         peer_support.compact.then_some(compact_refresh),
     )?;
-    crate::appliance::nixos::record_manage_contact(
-        managed_device_id(managed)?,
-        managed
-            .public_key_fingerprint
-            .as_deref()
-            .ok_or_else(|| anyhow!("managed fingerprint missing"))?,
-        &state.config.manage.api_url,
-    )?;
+    let contact_device_id = managed_device_id(managed)?.to_string();
+    let contact_fingerprint = managed
+        .public_key_fingerprint
+        .clone()
+        .ok_or_else(|| anyhow!("managed fingerprint missing"))?;
+    let contact_origin = state.config.manage.api_url.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::appliance::nixos::record_manage_contact(
+            &contact_device_id,
+            &contact_fingerprint,
+            &contact_origin,
+        )
+    })
+    .await
+    .context("join manage contact receipt write")??;
     crate::console_status::record_retirement(None);
     crate::console_status::notify_changed();
     Ok(NestReportReceipt)
@@ -2560,7 +2585,8 @@ async fn apply_boot_config(state: &AppState, config: &AgentBootConfigResponse) -
     if let Some(desired) = &mut discovery {
         desired.complete &= config.clients_complete && config.profiles_complete;
     }
-    crate::pxe_discovery::persist(state, discovery.as_ref(), &settings.bootloader_filename)?;
+    crate::pxe_discovery::persist_async(state, discovery, settings.bootloader_filename.clone())
+        .await?;
     state.update_runtime_settings(RuntimeSettings {
         public_base_url: settings.public_base_url,
         bootloader_filename: settings.bootloader_filename,
@@ -2622,7 +2648,11 @@ async fn sync_profiles(
     profiles: &[ManagedBootProfile],
     profiles_complete: bool,
 ) -> Result<()> {
-    clear_synced_default_profiles(tx).await?;
+    let desired_default = profiles
+        .iter()
+        .find(|profile| profile.is_default)
+        .map(|profile| profile.id.as_str());
+    clear_synced_default_profiles(tx, desired_default).await?;
 
     let desired: HashSet<String> = profiles.iter().map(|profile| profile.id.clone()).collect();
     for profile in profiles {
@@ -2635,22 +2665,41 @@ async fn sync_profiles(
                 .fetch_optional(&mut **tx)
                 .await?;
         let raw_script = clean_optional(profile.raw_script.clone());
+        let name = profile.name.trim();
+        let profile_type = profile_type.as_str();
+        let enabled = bool_to_i64(profile.enabled);
+        let is_default = bool_to_i64(profile.is_default);
+        let one_time = bool_to_i64(profile.one_time);
         if let Some(id) = existing {
             sqlx::query(
                 "UPDATE boot_profiles
                  SET name = ?, description = ?, profile_type = ?, enabled = ?,
                      is_default = ?, one_time = ?, raw_script = ?, updated_at = ?
-                 WHERE id = ?",
+                 WHERE id = ?
+                   AND (name IS NOT ?
+                        OR description IS NOT ?
+                        OR profile_type IS NOT ?
+                        OR enabled IS NOT ?
+                        OR is_default IS NOT ?
+                        OR one_time IS NOT ?
+                        OR raw_script IS NOT ?)",
             )
-            .bind(profile.name.trim())
+            .bind(name)
             .bind(&profile.description)
-            .bind(profile_type.as_str())
-            .bind(bool_to_i64(profile.enabled))
-            .bind(bool_to_i64(profile.is_default))
-            .bind(bool_to_i64(profile.one_time))
-            .bind(raw_script)
+            .bind(profile_type)
+            .bind(enabled)
+            .bind(is_default)
+            .bind(one_time)
+            .bind(&raw_script)
             .bind(&now)
             .bind(id)
+            .bind(name)
+            .bind(&profile.description)
+            .bind(profile_type)
+            .bind(enabled)
+            .bind(is_default)
+            .bind(one_time)
+            .bind(&raw_script)
             .execute(&mut **tx)
             .await?;
         } else {
@@ -2661,12 +2710,12 @@ async fn sync_profiles(
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&profile.id)
-            .bind(profile.name.trim())
+            .bind(name)
             .bind(&profile.description)
-            .bind(profile_type.as_str())
-            .bind(bool_to_i64(profile.enabled))
-            .bind(bool_to_i64(profile.is_default))
-            .bind(bool_to_i64(profile.one_time))
+            .bind(profile_type)
+            .bind(enabled)
+            .bind(is_default)
+            .bind(one_time)
             .bind(raw_script)
             .bind(&now)
             .bind(&now)
@@ -2710,10 +2759,28 @@ async fn sync_deleted_profiles(
     Ok(())
 }
 
-async fn clear_synced_default_profiles(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
-    sqlx::query("UPDATE boot_profiles SET is_default = 0")
-        .execute(&mut **tx)
-        .await?;
+async fn clear_synced_default_profiles(
+    tx: &mut Transaction<'_, Sqlite>,
+    keep_managed_profile_id: Option<&str>,
+) -> Result<()> {
+    match keep_managed_profile_id {
+        Some(managed_id) => {
+            sqlx::query(
+                "UPDATE boot_profiles
+                 SET is_default = 0
+                 WHERE is_default != 0
+                   AND (managed_profile_id IS NULL OR managed_profile_id <> ?)",
+            )
+            .bind(managed_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        None => {
+            sqlx::query("UPDATE boot_profiles SET is_default = 0 WHERE is_default != 0")
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
     Ok(())
 }
 
@@ -2791,6 +2858,9 @@ async fn sync_clients(
             .await?;
         }
         if let Some(id) = existing {
+            let hostname = clean_optional(client.hostname.clone());
+            let managed_device_id = clean_optional(client.managed_device_id.clone());
+            let reinstall_request_id = clean_optional(client.reinstall_request_id.clone());
             sqlx::query(
                 "UPDATE devices
                  SET managed_client_id = ?, mac = ?, hostname = ?,
@@ -2803,11 +2873,22 @@ async fn sync_clients(
                      END,
                      one_time_profile_id = ?,
                      managed_device_id = ?, reinstall_request_id = ?, updated_at = ?
-                 WHERE id = ?",
+                 WHERE id = ?
+                   AND (managed_client_id IS NOT ?
+                        OR mac IS NOT ?
+                        OR hostname IS NOT ?
+                        OR serial_number IS NOT COALESCE(?, serial_number)
+                        OR last_seen_at IS NOT COALESCE(?, last_seen_at)
+                        OR notes IS NOT ?
+                        OR tags IS NOT ?
+                        OR default_profile_id IS NOT ?
+                        OR one_time_profile_id IS NOT ?
+                        OR managed_device_id IS NOT ?
+                        OR reinstall_request_id IS NOT ?)",
             )
             .bind(&client.id)
             .bind(&mac)
-            .bind(clean_optional(client.hostname.clone()))
+            .bind(&hostname)
             .bind(&serial_number)
             .bind(&client.last_seen_at)
             .bind(&client.notes)
@@ -2815,10 +2896,21 @@ async fn sync_clients(
             .bind(default_profile_id)
             .bind(one_time_profile_id)
             .bind(one_time_profile_id)
-            .bind(clean_optional(client.managed_device_id.clone()))
-            .bind(clean_optional(client.reinstall_request_id.clone()))
+            .bind(&managed_device_id)
+            .bind(&reinstall_request_id)
             .bind(&now)
             .bind(id)
+            .bind(&client.id)
+            .bind(&mac)
+            .bind(&hostname)
+            .bind(&serial_number)
+            .bind(&client.last_seen_at)
+            .bind(&client.notes)
+            .bind(&tags)
+            .bind(default_profile_id)
+            .bind(one_time_profile_id)
+            .bind(&managed_device_id)
+            .bind(&reinstall_request_id)
             .execute(&mut **tx)
             .await?;
         } else {
@@ -3037,6 +3129,7 @@ async fn ensure_managed_build_wallpaper(
     );
     let mut response = signed_request(state, managed, Method::GET, &path_and_query, Vec::new())
         .await?
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await
         .context("download managed Blueprint wallpaper request failed")?;
@@ -3226,7 +3319,7 @@ pub(crate) struct NestBootIdentity {
 /// This never creates or rotates key material: PXE must fail closed until the
 /// same identity Tiaris has adopted is durable on disk.
 pub(crate) fn nest_boot_identity(config: &AppConfig) -> Result<NestBootIdentity> {
-    let managed = load_managed_state_from_config(config)?;
+    let managed = load_managed_identity_from_config(config)?;
     let device_id = managed_device_id(&managed)?.to_string();
     let signing_key = signing_key(&managed)?;
     Ok(NestBootIdentity {
@@ -3237,6 +3330,18 @@ pub(crate) fn nest_boot_identity(config: &AppConfig) -> Result<NestBootIdentity>
 
 fn load_managed_state(state: &AppState) -> Result<ManagedState> {
     load_managed_state_from_config(&state.config)
+}
+
+/// Read `manage-state.json` without parsing the separate cache-inventories
+/// file. Used by callers that only need signing identity (`probe_build_work`,
+/// boot-grant signing, and boot-config refreshes).
+fn load_managed_identity_from_config(config: &AppConfig) -> Result<ManagedState> {
+    let path = &config.manage.state_path;
+    if !path.exists() {
+        return Ok(ManagedState::default());
+    }
+    let raw = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_slice(&raw).with_context(|| format!("failed to parse {}", path.display()))
 }
 
 fn load_managed_state_from_config(config: &AppConfig) -> Result<ManagedState> {
@@ -3334,6 +3439,20 @@ fn acquire_managed_state_lock(config: &AppConfig) -> Result<AdvisoryFileLock> {
         .context("open managed state lock")
 }
 
+async fn save_managed_state_async(state: &AppState, managed: &ManagedState) -> Result<()> {
+    let inventories_path = cache_inventories_path(&state.config);
+    let state_path = state.config.manage.state_path.clone();
+    let inventories_bytes = serialize_secure_json(&compact_report::Inventories::of(managed))?;
+    let state_bytes = serialize_secure_json(managed)?;
+    tokio::task::spawn_blocking(move || {
+        write_secure_json_bytes(&inventories_path, &inventories_bytes)?;
+        write_secure_json_bytes(&state_path, &state_bytes)
+    })
+    .await
+    .context("join managed state write")?
+}
+
+#[cfg(test)]
 fn save_managed_state(state: &AppState, managed: &ManagedState) -> Result<()> {
     write_secure_json(
         &cache_inventories_path(&state.config),
@@ -3342,12 +3461,28 @@ fn save_managed_state(state: &AppState, managed: &ManagedState) -> Result<()> {
     write_secure_json(&state.config.manage.state_path, managed)
 }
 
+fn serialize_secure_json(value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+#[cfg(test)]
 fn write_secure_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let bytes = serialize_secure_json(value)?;
+    write_secure_json_bytes(path, &bytes)
+}
+
+fn write_secure_json_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    #[cfg(unix)]
+    if crate::state_files::regular_file_matches(path, bytes, 0o600) {
+        return Ok(());
+    }
     let tmp = secure_json_tmp_path(path)?;
-    let result = write_secure_json_via_tmp(path, &tmp, value);
+    let result = write_secure_json_bytes_via_tmp(path, &tmp, bytes);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -3372,7 +3507,7 @@ fn secure_json_tmp_path(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(tmp_name))
 }
 
-fn write_secure_json_via_tmp(path: &Path, tmp: &Path, value: &impl Serialize) -> Result<()> {
+fn write_secure_json_bytes_via_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -3388,8 +3523,7 @@ fn write_secure_json_via_tmp(path: &Path, tmp: &Path, value: &impl Serialize) ->
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(&serde_json::to_vec_pretty(value)?)?;
-    file.write_all(b"\n")?;
+    file.write_all(bytes)?;
     file.sync_all()
         .with_context(|| format!("failed to sync temporary {}", tmp.display()))?;
     drop(file);

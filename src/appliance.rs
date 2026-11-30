@@ -231,6 +231,16 @@ fn write_atomic_json(path: &Path, value: &impl Serialize, mode: u32) -> Result<(
         .parent()
         .ok_or_else(|| anyhow!("appliance state path has no parent"))?;
     fs::create_dir_all(parent)?;
+    let mut body = serde_json::to_vec(value)?;
+    body.push(b'\n');
+    let root_group_nest = nixos::is_nixos()
+        && unsafe { libc::geteuid() } == 0
+        && (path.starts_with("/var/lib/tiaris-nest/control")
+            || path.starts_with("/var/lib/tiaris-nest/status"));
+    let expected_owner = root_group_nest.then_some((0, 985));
+    if crate::state_files::regular_file_matches_owner(path, &body, mode & 0o777, expected_owner) {
+        return Ok(());
+    }
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -238,25 +248,19 @@ fn write_atomic_json(path: &Path, value: &impl Serialize, mode: u32) -> Result<(
             .ok_or_else(|| anyhow!("appliance state filename is invalid"))?,
         uuid::Uuid::new_v4()
     ));
-    let body = serde_json::to_vec(value)?;
     let result = (|| -> Result<()> {
         let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
-        if nixos::is_nixos()
-            && unsafe { libc::geteuid() } == 0
-            && (path.starts_with("/var/lib/tiaris-nest/control")
-                || path.starts_with("/var/lib/tiaris-nest/status"))
-        {
+        if root_group_nest {
             use std::os::fd::AsRawFd;
             if unsafe { libc::fchown(file.as_raw_fd(), 0, 985) } != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
         }
         file.write_all(&body)?;
-        file.write_all(b"\n")?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
         sync_directory(parent)

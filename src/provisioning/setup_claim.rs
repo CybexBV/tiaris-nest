@@ -1098,6 +1098,7 @@ impl Transport {
     fn new(origin: &str) -> Result<Self> {
         let client = |local: IpAddr, connect_timeout: Duration, timeout: Duration| {
             reqwest::Client::builder()
+                .no_gzip()
                 .redirect(Policy::none())
                 .connect_timeout(connect_timeout)
                 .timeout(timeout)

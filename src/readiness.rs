@@ -674,7 +674,13 @@ async fn public_boot_url_reachable(public_base_url: &str) -> bool {
 }
 
 fn public_boot_client() -> Result<Client, reqwest::Error> {
-    public_boot_client_builder().build()
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = public_boot_client_builder().build()?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
 }
 
 fn public_boot_client_builder() -> ClientBuilder {
@@ -682,8 +688,11 @@ fn public_boot_client_builder() -> ClientBuilder {
         // Connect to the validated appliance LAN address while forcing the
         // source to loopback. nginx consequently forwards 127.0.0.1 and the
         // boot route can authenticate this as its internal checker instead of
-        // recording a fake device boot event.
+        // recording a fake device boot event. Keep zero idle connections so
+        // every readiness check verifies a fresh loopback TCP connect.
         .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .pool_max_idle_per_host(0)
+        .no_gzip()
         .redirect(Policy::none())
         .no_proxy()
         .timeout(READINESS_TIMEOUT)

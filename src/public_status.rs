@@ -31,6 +31,9 @@ pub(crate) fn write_public_json(path: &Path, body: &[u8], maximum: usize) -> Res
             return Err(error).with_context(|| format!("inspect {}", parent.display()));
         }
     }
+    if crate::state_files::regular_file_matches(path, body, 0o644) {
+        return Ok(());
+    }
     let name = path
         .file_name()
         .and_then(|name| name.to_str())

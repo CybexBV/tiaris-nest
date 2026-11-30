@@ -1267,3 +1267,23 @@ fn vulnix_cache_lives_on_cache_root_not_state_partition() {
         PathBuf::from("/var/cache/tiaris-nest/vulnix")
     );
 }
+
+#[test]
+fn vulnix_memory_limit_scales_below_8gib_on_8gib_hosts() {
+    let gib = 1024 * 1024 * 1024;
+    assert_eq!(vulnix_memory_limit_bytes(None), VULNIX_MEMORY_LIMIT_BYTES);
+    assert_eq!(
+        vulnix_memory_limit_bytes(Some((16 * gib, 8 * gib))),
+        VULNIX_MEMORY_LIMIT_BYTES
+    );
+    assert_eq!(
+        vulnix_memory_limit_bytes(Some((12 * gib, 8 * gib))),
+        VULNIX_MEMORY_LIMIT_BYTES
+    );
+    let on_8gib = vulnix_memory_limit_bytes(Some((8 * gib, 8 * gib)));
+    assert!(on_8gib >= 4 * gib && on_8gib < 6 * gib, "on_8gib={on_8gib}");
+    assert_eq!(
+        vulnix_memory_limit_bytes(Some((4 * gib, 4 * gib))),
+        VULNIX_MIN_MEMORY_LIMIT_BYTES
+    );
+}

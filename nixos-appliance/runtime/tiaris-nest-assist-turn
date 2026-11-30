@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Reconcile the appliance's LAN-only TURN service from its managed config."""
+import contextlib
 import datetime
 import ipaddress
 import json
@@ -145,13 +146,27 @@ def render_firewall(address):
 
 
 def install_firewall(address=None):
-    existing = command('nft', 'list', 'table', 'inet', TABLE).returncode == 0
+    stamp = RUN / 'firewall.nft'
+    listed = command('nft', 'list', 'table', 'inet', TABLE)
+    existing = listed.returncode == 0
+    rendered = render_firewall(address) if address is not None else None
+    rendered_bytes = rendered.encode() if rendered is not None else None
+    if (rendered_bytes is not None and existing
+            and stamp.is_file() and stamp.read_bytes() == rendered_bytes
+            and f'ip daddr != {address} drop' in listed.stdout
+            and 'chain input {' in listed.stdout
+            and 'chain output {' in listed.stdout):
+        return
     rules = f'delete table inet {TABLE}\n' if existing else ''
-    if address is not None:
-        rules += render_firewall(address)
+    if rendered is not None:
+        rules += rendered
     if rules:
         command('nft', '--check', '-f', '-', input=rules, check=True)
         command('nft', '-f', '-', input=rules, check=True)
+    if rendered_bytes is not None:
+        write(stamp, rendered_bytes, mode=0o644, group=0)
+    else:
+        stamp.unlink(missing_ok=True)
 
 
 def install_keys(keys):
@@ -161,14 +176,18 @@ def install_keys(keys):
     initialize = not DATABASE.exists()
     if initialize:
         write(DATABASE, b'', mode=0o640, group=TURN_ID)
-    with sqlite3.connect(DATABASE, timeout=3) as db:
+    wanted = set(keys.values())
+    with contextlib.closing(sqlite3.connect(DATABASE, timeout=3)) as db, db:
         if initialize:
             schema = Path(os.environ['TIARIS_NEST_TURN_DB_SCHEMA'])
             db.executescript(schema.read_text())
+        else:
+            current = {value for value, in db.execute('SELECT value FROM turn_secret WHERE realm = ?', (REALM,))}
+            if current == wanted:
+                return
         db.execute('PRAGMA secure_delete = ON')
         db.execute('BEGIN IMMEDIATE')
         current = {value for value, in db.execute('SELECT value FROM turn_secret WHERE realm = ?', (REALM,))}
-        wanted = set(keys.values())
         db.executemany('INSERT INTO turn_secret (realm, value) VALUES (?, ?)',
                        [(REALM, value) for value in wanted - current])
         db.executemany('DELETE FROM turn_secret WHERE realm = ? AND value = ?',

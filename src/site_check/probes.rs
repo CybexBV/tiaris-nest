@@ -423,6 +423,7 @@ pub(crate) struct HttpAnswer {
 /// GET `url` without redirects; `None` when no HTTP answer arrived.
 pub(crate) async fn http_get(url: &str, expect: &str) -> Option<HttpAnswer> {
     let client = reqwest::Client::builder()
+        .no_gzip()
         .timeout(Duration::from_secs(10))
         .connect_timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())

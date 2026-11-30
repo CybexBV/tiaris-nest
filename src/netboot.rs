@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
+    io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::Mutex,
@@ -1146,6 +1146,20 @@ async fn import_bundle(
     .await
 }
 
+/// Keep disposable ~1.4 GiB runtime download partials on the large cache/root
+/// filesystem (`/var/cache/tiaris-nest/netboot-staging` on an appliance,
+/// outside every nginx-served root) instead of the 16 GiB `TIARIS_STATE`
+/// partition (`paths.data_dir`).
+fn netboot_staging_dir(config: &crate::config::AppConfig) -> PathBuf {
+    config
+        .paths
+        .boot_assets_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && *parent != Path::new("/"))
+        .map(|parent| parent.join("netboot-staging"))
+        .unwrap_or_else(|| config.paths.data_dir.join("netboot").join("staging"))
+}
+
 /// Download, hash, extract, check and publish a bundle as verified. Only
 /// with `report` does the runtime row show its progress: a runtime prepared
 /// ahead of an appliance update (`prepare`) leaves the row to the runtime in
@@ -1177,23 +1191,24 @@ async fn import_bundle_reporting(
         ));
     }
 
-    let private_root = state.config.paths.data_dir.join("netboot");
-    let staging_root = private_root.join("staging");
+    let staging_root = netboot_staging_dir(&state.config);
+    let legacy_staging_root = state.config.paths.data_dir.join("netboot").join("staging");
     let public_root = state.config.paths.boot_assets_dir.join("netboot");
     let extraction_root = public_root.join(".staging");
     tokio_fs::create_dir_all(&staging_root).await?;
+    let _ = fs::set_permissions(&staging_root, fs::Permissions::from_mode(0o700));
     tokio_fs::create_dir_all(&public_root).await?;
     tokio_fs::create_dir_all(&extraction_root).await?;
     let expanded_bytes = expected_expanded_runtime_bytes(descriptor)?;
-    if fs::metadata(&private_root)?.dev() == fs::metadata(&public_root)?.dev() {
+    if fs::metadata(&staging_root)?.dev() == fs::metadata(&public_root)?.dev() {
         let peak_bytes = descriptor
             .size_bytes
             .checked_add(expanded_bytes)
             .ok_or_else(|| anyhow!("workstation netboot import size overflow"))?;
-        crate::disk::ensure_headroom(&private_root, peak_bytes, "workstation netboot import")?;
+        crate::disk::ensure_headroom(&staging_root, peak_bytes, "workstation netboot import")?;
     } else {
         crate::disk::ensure_headroom(
-            &private_root,
+            &staging_root,
             descriptor.size_bytes,
             "workstation netboot download",
         )?;
@@ -1207,9 +1222,16 @@ async fn import_bundle_reporting(
     show("downloading", 1, 0).await?;
     let part = transport::partial_path(&staging_root, descriptor, bundle_transport_url)?;
     transport::discard_other_partials(&staging_root, descriptor, &part).await?;
-    download_bundle_reporting(state, descriptor, &part, bundle_transport_url, report).await?;
+    if legacy_staging_root != staging_root && legacy_staging_root.is_dir() {
+        let _ = transport::discard_other_partials(&legacy_staging_root, descriptor, &part).await;
+    }
+    let streamed_sha256 =
+        download_bundle_reporting(state, descriptor, &part, bundle_transport_url, report).await?;
     show("verifying", 70, descriptor.size_bytes).await?;
-    let actual = sha256_file(part.clone()).await?;
+    let actual = match streamed_sha256 {
+        Some(digest) => digest,
+        None => sha256_file(part.clone()).await?,
+    };
     if actual != descriptor.sha256 {
         tokio_fs::remove_file(&part).await.ok();
         bail!("workstation netboot bundle SHA-256 mismatch");
@@ -1361,16 +1383,21 @@ async fn download_bundle(
     part: &Path,
     bundle_transport_url: Option<&str>,
 ) -> Result<()> {
-    download_bundle_reporting(state, descriptor, part, bundle_transport_url, true).await
+    download_bundle_reporting(state, descriptor, part, bundle_transport_url, true)
+        .await
+        .map(|_| ())
 }
 
+/// Download `descriptor` into `part`, returning `Some(sha256)` when the entire
+/// file was streamed from byte 0 (so the caller can skip a redundant full-file
+/// re-read), or `None` when resuming or reusing existing bytes.
 async fn download_bundle_reporting(
     state: &AppState,
     descriptor: &WorkstationNetbootDescriptor,
     part: &Path,
     bundle_transport_url: Option<&str>,
     report: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if let Some(value) = bundle_transport_url {
         validate_descriptor(descriptor, &state.config.update.trusted_public_key)?;
         transport::validate_url(value, descriptor)?;
@@ -1406,7 +1433,7 @@ async fn download_bundle_reporting(
             true,
         )
         .await?;
-        return Ok(());
+        return Ok(None);
     }
     if offset > 0 {
         persist_download_progress(
@@ -1487,6 +1514,7 @@ async fn download_bundle_reporting(
         options.append(true);
     }
     let mut file = options.open(part).await?;
+    let mut hasher = (offset == 0).then(Sha256::new);
     let mut downloaded = offset;
     while let Some(chunk) = response
         .chunk()
@@ -1498,6 +1526,9 @@ async fn download_bundle_reporting(
             .ok_or_else(|| anyhow!("workstation netboot download size overflow"))?;
         if downloaded > descriptor.size_bytes {
             bail!("workstation netboot download exceeded its signed size");
+        }
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(&chunk);
         }
         file.write_all(&chunk).await?;
         persist_download_progress(
@@ -1526,7 +1557,7 @@ async fn download_bundle_reporting(
         true,
     )
     .await?;
-    Ok(())
+    Ok(hasher.map(|hasher| hex::encode(hasher.finalize())))
 }
 
 fn download_progress_percent(downloaded: u64, total: u64) -> i64 {
@@ -1575,11 +1606,15 @@ fn extract_and_verify(
     fs::create_dir(stage).context("create workstation netboot extraction directory")?;
     fs::set_permissions(stage, fs::Permissions::from_mode(0o755))?;
     let file = fs::File::open(archive_path)?;
+    crate::verification_io::sequential(&file);
     let decoder = zstd::Decoder::new(file).context("open workstation netboot zstd stream")?;
     let mut archive = tar::Archive::new(decoder);
     let mut seen = BTreeSet::new();
     let mut ordered_names = Vec::new();
     let mut archive_mtime = None;
+    let mut copy_buffer = vec![0u8; 256 * 1024];
+    let mut component_hashes = BTreeMap::new();
+    let mut manifest_body = Vec::new();
     for entry in archive
         .entries()
         .context("read workstation netboot tar entries")?
@@ -1633,11 +1668,31 @@ fn extract_and_verify(
         // The service intentionally runs with UMask=0077. Restore the signed
         // public component mode explicitly before checking and publishing it.
         output.set_permissions(fs::Permissions::from_mode(0o644))?;
-        let copied = std::io::copy(&mut entry, &mut output)?;
+        let mut hasher = Sha256::new();
+        let mut copied = 0u64;
+        loop {
+            let read = entry.read(&mut copy_buffer)?;
+            if read == 0 {
+                break;
+            }
+            let chunk = &copy_buffer[..read];
+            copied = copied
+                .checked_add(read as u64)
+                .ok_or_else(|| anyhow!("workstation netboot archive entry size overflow"))?;
+            if copied > declared_size {
+                bail!("workstation netboot archive entry exceeded its declared size");
+            }
+            hasher.update(chunk);
+            if name == "manifest.json" {
+                manifest_body.extend_from_slice(chunk);
+            }
+            output.write_all(chunk)?;
+        }
         if copied != declared_size {
             bail!("workstation netboot archive entry was truncated");
         }
         output.sync_all()?;
+        component_hashes.insert(name, hex::encode(hasher.finalize()));
     }
     let expected_names = BTreeSet::from([
         "manifest.json".to_string(),
@@ -1651,8 +1706,9 @@ fn extract_and_verify(
     if ordered_names != ["bzImage", "initrd", "manifest.json", "nix-store.squashfs"] {
         bail!("workstation netboot archive entries are not sorted");
     }
-    let manifest_body = fs::read(stage.join("manifest.json"))?;
-    if sha256_bytes(&manifest_body) != descriptor.manifest_sha256 {
+    if component_hashes.get("manifest.json").map(String::as_str)
+        != Some(descriptor.manifest_sha256.as_str())
+    {
         bail!("workstation netboot manifest SHA-256 mismatch");
     }
     let manifest = parse_canonical_manifest(&manifest_body)?;
@@ -1660,8 +1716,60 @@ fn extract_and_verify(
     if archive_mtime != Some(manifest.source_date_epoch) {
         bail!("workstation netboot archive timestamp does not match its manifest");
     }
-    verify_extracted_tree(stage, descriptor)?;
+    for name in COMPONENT_NAMES {
+        let expected = descriptor.components.get(name).expect("fixed component");
+        if component_hashes.get(name).map(String::as_str) != Some(expected.sha256.as_str()) {
+            bail!("workstation netboot component integrity mismatch");
+        }
+    }
+    verify_extracted_tree_metadata(stage, descriptor)?;
     sync_directory(stage)?;
+    Ok(())
+}
+
+fn verify_extracted_tree_metadata(
+    root: &Path,
+    descriptor: &WorkstationNetbootDescriptor,
+) -> Result<()> {
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.file_type().is_dir() {
+        bail!("workstation netboot bundle root is not a directory");
+    }
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow!("workstation netboot bundle filename is not UTF-8"))?;
+        if !names.insert(name.clone()) {
+            bail!("workstation netboot bundle contains duplicate files");
+        }
+        if name != "manifest.json" && !COMPONENT_NAMES.contains(&name.as_str()) {
+            bail!("workstation netboot bundle contains an unexpected file");
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if !metadata.file_type().is_file()
+            || metadata.nlink() != 1
+            || metadata.permissions().mode() & 0o777 != 0o644
+        {
+            bail!("workstation netboot bundle file metadata is unsafe");
+        }
+        if let Some(expected) = descriptor.components.get(&name) {
+            if metadata.len() != expected.size_bytes {
+                bail!("workstation netboot component integrity mismatch");
+            }
+        }
+    }
+    let expected_names = BTreeSet::from([
+        "manifest.json".to_string(),
+        "bzImage".to_string(),
+        "initrd".to_string(),
+        "nix-store.squashfs".to_string(),
+    ]);
+    if names != expected_names {
+        bail!("workstation netboot bundle does not contain its exact component set");
+    }
     Ok(())
 }
 
@@ -5217,5 +5325,16 @@ mod tests {
             },
             signature: String::new(),
         }
+    }
+
+    #[test]
+    fn netboot_staging_dir_lives_on_cache_root_outside_served_www() {
+        let mut config = crate::config::AppConfig::default();
+        config.paths.data_dir = PathBuf::from("/var/lib/tiaris-nest/state/agent");
+        config.paths.boot_assets_dir = PathBuf::from("/var/cache/tiaris-nest/www");
+        assert_eq!(
+            netboot_staging_dir(&config),
+            PathBuf::from("/var/cache/tiaris-nest/netboot-staging")
+        );
     }
 }

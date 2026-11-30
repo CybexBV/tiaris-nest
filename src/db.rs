@@ -2383,11 +2383,28 @@ pub async fn replace_managed_cache_protections(
     keys: &[(String, String)],
     complete: bool,
 ) -> AppResult<()> {
-    let mut tx = pool.begin().await?;
-    let now = now_rfc3339();
+    let mut normalized = Vec::with_capacity(keys.len());
+    let mut desired = std::collections::BTreeSet::new();
     for (artifact_type, hash) in keys {
         let artifact_type = normalize_artifact_type(artifact_type, "artifact_type")?;
         let hash = normalize_sha256(hash, "hash", false)?;
+        if desired.insert((artifact_type.clone(), hash.clone())) {
+            normalized.push((artifact_type, hash));
+        }
+    }
+    let existing: std::collections::BTreeSet<(String, String)> =
+        sqlx::query_as("SELECT artifact_type, hash FROM managed_cache_protections")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+    if (complete && existing == desired) || (!complete && desired.is_subset(&existing)) {
+        return Ok(());
+    }
+
+    let mut tx = pool.begin().await?;
+    let now = now_rfc3339();
+    for (artifact_type, hash) in normalized {
         sqlx::query(
             "INSERT INTO managed_cache_protections (artifact_type, hash, updated_at)
              VALUES (?, ?, ?)
@@ -5686,6 +5703,21 @@ mod tests {
                 .unwrap()
                 .contains(&("nixos_closure".into(), "a".repeat(64)))
         );
+        // Repeating the identical protection snapshot skips the write transaction.
+        sqlx::query("UPDATE managed_cache_protections SET updated_at = '2000-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        replace_managed_cache_protections(&pool, &[("nixos_closure".into(), "a".repeat(64))], true)
+            .await
+            .unwrap();
+        let unchanged_at: String = sqlx::query_scalar(
+            "SELECT updated_at FROM managed_cache_protections WHERE artifact_type = 'nixos_closure'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(unchanged_at, "2000-01-01T00:00:00Z");
 
         delete_cache_artifact(&pool, artifact.id).await.unwrap();
         let deleted = cache_inventory_state(&pool).await.unwrap();

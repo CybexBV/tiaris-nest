@@ -58,6 +58,26 @@ def bounded(path, limit=2 * 1024 * 1024, *, root=False):
     require(len(value) <= limit, 'inventory_too_large')
     return value
 
+
+def cached_parsed(cache, path, parse, limit=2 * 1024 * 1024, *, root=False):
+    """Open `path` with full O_NOFOLLOW/fstat verification and skip reading and
+    parsing when the verified regular file's identity and mtime are unchanged."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, 'unsafe_state_file')
+        if root:
+            require(info.st_uid == 0 and not info.st_mode & 0o022, 'unsafe_configuration')
+        key = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+        cached = cache.get(path)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        value = stream.read(limit + 1)
+    require(len(value) <= limit, 'inventory_too_large')
+    parsed = parse(value)
+    cache[path] = (key, parsed)
+    return parsed
+
 def read_json(path, **kwargs):
     return json.loads(bounded(path, **kwargs))
 
@@ -198,6 +218,7 @@ class Supervisor:
         self.monitor = site_probe.AnswerMonitor()
         self.probed_at = 0.0
         self.probe_request = None
+        self.file_cache = {}
 
     def follow(self, stream):
         # Proxy answers feed the dropped-answer monitor; everything except
@@ -267,10 +288,12 @@ class Supervisor:
     def reconcile(self):
         if time.monotonic() < self.retry_after:
             self.status('unavailable', 'proxy_retry_pending'); return
-        config = tomllib.loads(bounded(CONFIG, root=True).decode())
+        config = cached_parsed(self.file_cache, CONFIG, lambda raw: tomllib.loads(raw.decode()), root=True)
         state_path = Path(config['manage']['state_path'])
         require(str(state_path.parent) in ('/var/lib/tiaris-nest/state/agent', '/var/lib/tiaris-nest/state'), 'unsafe_state_path')
-        desired, filename, stale = validate_desired(read_json(state_path.parent / 'pxe-discovery.json'), int(time.time()))
+        discovery_path = state_path.parent / 'pxe-discovery.json'
+        wrapper = cached_parsed(self.file_cache, discovery_path, json.loads)
+        desired, filename, stale = validate_desired(wrapper, int(time.time()))
         network = current_network()
         own = desired['server_device_id']
         self.identity = hashlib.sha256(own.encode()).hexdigest()
