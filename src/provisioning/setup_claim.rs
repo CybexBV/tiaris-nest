@@ -27,7 +27,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
 use reqwest::{Method, StatusCode, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{

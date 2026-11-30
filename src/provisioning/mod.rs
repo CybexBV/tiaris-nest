@@ -1030,6 +1030,13 @@ pub async fn report_install_stage(
     storage::save_durable_state(state_mount, &state)
 }
 
+/// A new Ed25519 key from the operating system's random source.
+pub(crate) fn new_signing_key() -> SigningKey {
+    let mut secret = [0u8; 32];
+    OsRng.fill_bytes(&mut secret);
+    SigningKey::from_bytes(&secret)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,11 +1240,4 @@ mod tests {
         assert!(reporting.contains("client.poll_plan(provisioning_key)"));
         assert!(reporting.contains("plan.id != failed_plan.id"));
     }
-}
-
-/// A new Ed25519 key from the operating system's random source.
-pub(crate) fn new_signing_key() -> SigningKey {
-    let mut secret = [0u8; 32];
-    OsRng.fill_bytes(&mut secret);
-    SigningKey::from_bytes(&secret)
 }
