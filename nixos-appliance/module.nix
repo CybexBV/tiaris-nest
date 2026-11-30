@@ -159,6 +159,10 @@ in {
       # nginx sends the verified runtime bundles below it (nginx.nix); the
       # daemon's staging tree inside stays 0700.
       "d /var/cache/tiaris-nest/www/netboot 0755 tiaris-nest tiaris-nest -"
+      "d /var/cache/tiaris-nest/netboot-staging 0700 tiaris-nest tiaris-nest -"
+      # Remove legacy netboot download partials on TIARIS_STATE; staging lives
+      # on TIARIS_ROOT (/var/cache/tiaris-nest/netboot-staging) instead.
+      "R! /var/lib/tiaris-nest/state/agent/netboot/staging"
       "d /var/cache/tiaris-nest/vulnix 0700 tiaris-nest tiaris-nest -"
       # Remove legacy vulnix cache on TIARIS_STATE; the scanner caches NVD data
       # on TIARIS_ROOT (/var/cache/tiaris-nest/vulnix) instead.
