@@ -75,12 +75,13 @@
   boot.kernelParams = [ "panic=30" "console=ttyS0,115200n8" "console=tty0" ];
   hardware.cpu.intel.updateMicrocode = true;
   hardware.cpu.amd.updateMicrocode = true;
-  fileSystems."/" = { device = "/dev/disk/by-label/TIARIS_ROOT"; fsType = "ext4"; };
+  fileSystems."/" = { device = "/dev/disk/by-label/TIARIS_ROOT"; fsType = "ext4"; options = [ "noatime" ]; };
   fileSystems."/boot" = { device = "/dev/disk/by-label/TIARIS_EFI"; fsType = "vfat"; options = [ "umask=0077" ]; };
-  fileSystems."/var/lib/tiaris-nest/state" = { device = "/dev/disk/by-label/TIARIS_STATE"; fsType = "ext4"; options = [ "nodev" "nosuid" ]; neededForBoot = true; };
-  fileSystems."/nix" = { device = "/var/cache/tiaris-nest/nix"; fsType = "none"; options = [ "bind" "nodev" "nosuid" ]; neededForBoot = true; depends = [ "/" ]; };
+  fileSystems."/var/lib/tiaris-nest/state" = { device = "/dev/disk/by-label/TIARIS_STATE"; fsType = "ext4"; options = [ "nodev" "nosuid" "noatime" ]; neededForBoot = true; };
+  fileSystems."/nix" = { device = "/var/cache/tiaris-nest/nix"; fsType = "none"; options = [ "bind" "nodev" "nosuid" "noatime" ]; neededForBoot = true; depends = [ "/" ]; };
   fileSystems."/var/lib/tiaris-nest/control" = { device = "/var/lib/tiaris-nest/state/control"; fsType = "none"; options = [ "bind" "nodev" "nosuid" ]; depends = [ "/var/lib/tiaris-nest/state" ]; };
   fileSystems."/var/lib/tiaris-nest/status" = { device = "/var/lib/tiaris-nest/state/status"; fsType = "none"; options = [ "bind" "nodev" "nosuid" ]; depends = [ "/var/lib/tiaris-nest/state" ]; };
+  services.fstrim.enable = true;
   swapDevices = [ { device = "/dev/disk/by-label/TIARIS_SWAP"; priority = 10; } ];
   zramSwap = {
     enable = true;

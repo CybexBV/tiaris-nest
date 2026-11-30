@@ -49,9 +49,19 @@ class Timex(ctypes.Structure):
                 ('stbcnt', ctypes.c_long), ('tai', ctypes.c_int), ('_padding', ctypes.c_int * 11)]
 
 
+_LIBC = None
+
+
+def _load_libc():
+    global _LIBC
+    if _LIBC is None:
+        _LIBC = ctypes.CDLL(ctypes.util.find_library('c') or 'libc.so.6', use_errno=True)
+    return _LIBC
+
+
 def kernel_clock():
     """(synchronized, max error in microseconds) from adjtimex, read-only."""
-    libc = ctypes.CDLL(ctypes.util.find_library('c') or 'libc.so.6', use_errno=True)
+    libc = _load_libc()
     value = Timex()
     value.modes = 0
     state = libc.adjtimex(ctypes.byref(value))

@@ -25,6 +25,10 @@ let
 in {
   enable = true;
   defaultListenAddresses = [ "0.0.0.0" ];
+  # 30+ classrooms installing in parallel open ~25 Nix connections per machine,
+  # and each proxied request takes two FDs (client + upstream).
+  appendConfig = "worker_rlimit_nofile 16384;";
+  eventsConfig = "worker_connections 4096;";
   upstreams.tiaris_nest = {
     servers."127.0.0.1:8080" = { };
     extraConfig = "keepalive 64;";
@@ -43,6 +47,9 @@ in {
       proxy_set_header X-Tiaris-Client-Port $remote_port;
     '';
     locations."/".proxyPass = daemon;
+    # Binary-cache traffic is counted in-process (`routes/files.rs`); skip
+    # per-NAR access logs so classroom installs do not flood journald/disk.
+    locations."/cache/" = { proxyPass = daemon; extraConfig = "access_log off;"; };
     locations."~ \"^/boot-session/[A-Za-z0-9_-]{22}/context\\.cpio$\"" = { proxyPass = daemon; extraConfig = "access_log off;"; };
     locations."= /files/assets/pxe-menu.png".alias = pxeMenu;
     locations."~ \"^/manage-source/(?<source_file>[0-9a-f]{40}\\.(?:tar|json))$\"" = { alias = "/usr/share/tiaris-nest/manage-source/$source_file"; extraConfig = ''
@@ -57,7 +64,9 @@ in {
     # (src/provisioning/storage.rs).
     locations."~ \"^/_tiaris/cache/(?<cache_file>${base32}{32}\\.narinfo|nix-cache-info|nar/${base32}{52}\\.nar(?:\\.(?:xz|bz2|zst|gz|lzip|lz4|br))?)$\"" = {
       alias = "/var/cache/tiaris-nest/www/cache/$cache_file";
-      extraConfig = handedFile;
+      extraConfig = handedFile + ''
+        access_log off;
+      '';
     };
     # The installer checks this exact ETag (Tiaris agent, installer_kexec.rs).
     locations."~ \"^/_tiaris/netboot/(?<bundle>[0-9a-f]{64})/(?<component>bzImage|initrd|nix-store\\.squashfs)$\"" = {

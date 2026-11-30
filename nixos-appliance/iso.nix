@@ -81,6 +81,10 @@ in {
   networking.useDHCP = lib.mkForce false;
   networking.useNetworkd = true;
   systemd.network.enable = true;
+  # Setup matches every wired NIC (`en* eth*`) with useDHCP disabled, so
+  # NixOS defaults wait-online to requiring all links. A server with an
+  # unplugged second NIC would otherwise stall for 120 s before setup starts.
+  systemd.network.wait-online.anyInterface = true;
   # Accept IPv6 Router Advertisements on the Setup ISO so dual-stack schools
   # can record both IPv4 and IPv6 nearby-claim sightings (installed appliances
   # and pre-claim static IPv4 stay IPv4-only).

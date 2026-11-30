@@ -82,5 +82,9 @@ let
     setupAcceptsIpv6RaForNearbyClaim =
       setup.systemd.network.networks."20-tiaris-installer".networkConfig.DHCP == "ipv4"
       && setup.systemd.network.networks."20-tiaris-installer".networkConfig.IPv6AcceptRA == true;
+    setupWaitsForAnyInterface = setup.systemd.network.wait-online.anyInterface == true;
+    nginxHandlesClassroomConcurrency =
+      installed.services.nginx.eventsConfig == "worker_connections 4096;"
+      && installed.services.nginx.appendConfig == "worker_rlimit_nofile 16384;";
   };
 in assert builtins.all (value: value) (builtins.attrValues checks); checks

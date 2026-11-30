@@ -42,7 +42,11 @@ let
       && installed.fileSystems."/var/lib/tiaris-nest/state".fsType == "ext4"
       && installed.fileSystems."/var/lib/tiaris-nest/state".neededForBoot
       && builtins.elem "nodev" installed.fileSystems."/var/lib/tiaris-nest/state".options
-      && builtins.elem "nosuid" installed.fileSystems."/var/lib/tiaris-nest/state".options;
+      && builtins.elem "nosuid" installed.fileSystems."/var/lib/tiaris-nest/state".options
+      && builtins.elem "noatime" installed.fileSystems."/var/lib/tiaris-nest/state".options
+      && builtins.elem "noatime" installed.fileSystems."/".options
+      && builtins.elem "noatime" installed.fileSystems."/nix".options;
+    periodicTrimEnabled = installed.services.fstrim.enable;
     controlAndStatusRemainOnState = installed.fileSystems."/var/lib/tiaris-nest/control".device == "/var/lib/tiaris-nest/state/control"
       && installed.fileSystems."/var/lib/tiaris-nest/status".device == "/var/lib/tiaris-nest/state/status";
     bootSelectionPreserved = installed.boot.loader.systemd-boot.enable

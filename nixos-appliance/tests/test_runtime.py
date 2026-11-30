@@ -1331,6 +1331,133 @@ class ManageSourceAndExportTests(unittest.TestCase):
         self.assertIn('root', storage)
         self.assertGreater(storage['root']['total_bytes'], 0)
 
+    def test_pxe_cached_parsed_skips_unchanged_and_revalidates_safety(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / 'pxe-discovery.json'
+            target.write_text('{"seq": 1}\n')
+            cache = {}
+            calls = []
+
+            def parse(raw):
+                calls.append(raw)
+                return json.loads(raw)
+
+            self.assertEqual(pxe.cached_parsed(cache, target, parse), {'seq': 1})
+            self.assertEqual(pxe.cached_parsed(cache, target, parse), {'seq': 1})
+            self.assertEqual(len(calls), 1)
+
+            replacement = root / 'pxe-discovery.new'
+            replacement.write_text('{"seq": 2}\n')
+            os.replace(replacement, target)
+            self.assertEqual(pxe.cached_parsed(cache, target, parse), {'seq': 2})
+            self.assertEqual(len(calls), 2)
+
+            hardlink = root / 'hardlink.json'
+            os.link(target, hardlink)
+            try:
+                with self.assertRaises(pxe.Unavailable):
+                    pxe.cached_parsed(cache, target, parse)
+            finally:
+                hardlink.unlink()
+
+            symlink = root / 'link.json'
+            symlink.symlink_to(target)
+            with self.assertRaises(OSError):
+                pxe.cached_parsed(cache, symlink, parse)
+
+    def test_assist_turn_firewall_and_keys_are_idempotent(self):
+        import ipaddress
+        import sqlite3
+
+        turn = script('tiaris-nest-assist-turn')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run_dir = root / 'run'
+            state_dir = root / 'state'
+            run_dir.mkdir()
+            schema = root / 'schema.sql'
+            schema.write_text('CREATE TABLE turn_secret (realm VARCHAR(127), value VARCHAR(256));\n')
+            addr = ipaddress.IPv4Address('10.20.0.5')
+            other = ipaddress.IPv4Address('10.20.0.6')
+
+            nft_calls = []
+            installed_table = {'stdout': None}
+
+            def fake_command(*args, **kwargs):
+                nft_calls.append(args)
+                if args[:4] == ('nft', 'list', 'table', 'inet'):
+                    if installed_table['stdout'] is None:
+                        return SimpleNamespace(returncode=1, stdout='', stderr='')
+                    return SimpleNamespace(returncode=0, stdout=installed_table['stdout'], stderr='')
+                if args[:3] == ('nft', '-f', '-'):
+                    rules = kwargs.get('input', '')
+                    installed_table['stdout'] = rules if 'table inet ' in rules else None
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+            def fake_write(path, body, **_kwargs):
+                Path(path).write_bytes(body)
+
+            def fake_directory(path, mode, **_kwargs):
+                Path(path).mkdir(mode=mode, parents=True, exist_ok=True)
+
+            with (
+                patch.object(turn, 'RUN', run_dir),
+                patch.object(turn, 'STATE', state_dir),
+                patch.object(turn, 'DATABASE', state_dir / 'turndb'),
+                patch.object(turn, 'command', side_effect=fake_command),
+                patch.object(turn, 'write', side_effect=fake_write),
+                patch.object(turn, 'directory', side_effect=fake_directory),
+                patch.dict(os.environ, {'TIARIS_NEST_TURN_DB_SCHEMA': str(schema)}),
+            ):
+                turn.install_firewall(addr)
+                self.assertEqual([c[:2] for c in nft_calls], [('nft', 'list'), ('nft', '--check'), ('nft', '-f')])
+                self.assertTrue((run_dir / 'firewall.nft').is_file())
+
+                nft_calls.clear()
+                turn.install_firewall(addr)
+                self.assertEqual([c[:2] for c in nft_calls], [('nft', 'list')])
+
+                # Changing the IP or stamp forces a rebuild.
+                nft_calls.clear()
+                turn.install_firewall(other)
+                self.assertEqual([c[:2] for c in nft_calls], [('nft', 'list'), ('nft', '--check'), ('nft', '-f')])
+
+                # Disabling removes the table and stamp.
+                nft_calls.clear()
+                turn.install_firewall(None)
+                self.assertEqual([c[:2] for c in nft_calls], [('nft', 'list'), ('nft', '--check'), ('nft', '-f')])
+                self.assertFalse((run_dir / 'firewall.nft').exists())
+
+                # Key installation skips writes when keys are unchanged.
+                keys = {'20261130-deadbeef': 'A' * 43}
+                turn.install_keys(keys)
+                db_path = state_dir / 'turndb'
+                with contextlib.closing(sqlite3.connect(db_path)) as db:
+                    before_change_counter = db.execute('PRAGMA data_version').fetchone()[0]
+                    rows = db.execute('SELECT value FROM turn_secret WHERE realm = ?', (turn.REALM,)).fetchall()
+                self.assertEqual(rows, [('A' * 43,)])
+                mtime_before = db_path.stat().st_mtime_ns
+                os.utime(db_path, ns=(mtime_before - 10_000_000_000, mtime_before - 10_000_000_000))
+                stale_mtime = db_path.stat().st_mtime_ns
+
+                turn.install_keys(keys)
+                self.assertEqual(db_path.stat().st_mtime_ns, stale_mtime)
+
+                rotated = {'20261130-cafebabe': 'B' * 43}
+                turn.install_keys(rotated)
+                with contextlib.closing(sqlite3.connect(db_path)) as db:
+                    rows = db.execute('SELECT value FROM turn_secret WHERE realm = ?', (turn.REALM,)).fetchall()
+                    after_change_counter = db.execute('PRAGMA data_version').fetchone()[0]
+                self.assertEqual(rows, [('B' * 43,)])
+                self.assertGreaterEqual(after_change_counter, before_change_counter)
+
+    def test_time_service_caches_libc_handle(self):
+        timeservice = script('tiaris-nest-time')
+        first = timeservice._load_libc()
+        second = timeservice._load_libc()
+        self.assertIs(first, second)
+
 
 if __name__ == '__main__':
     unittest.main()
