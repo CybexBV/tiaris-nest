@@ -48,6 +48,10 @@ let
       && builtins.elem "/run/tiaris-nest" daemon.ReadWritePaths;
     daemonStaysHardened = daemon.User == "tiaris-nest" && daemon.NoNewPrivileges
       && daemon.ProtectSystem == "strict" && daemon.CapabilityBoundingSet == "";
+    coreServicesProtectedFromOom = daemon.OOMScoreAdjust == -500
+      && installed.systemd.services.nginx.serviceConfig.OOMScoreAdjust == -500
+      && installed.systemd.services.tftpd-hpa.serviceConfig.OOMScoreAdjust == -500
+      && installed.systemd.services.tiaris-nest-pxe.serviceConfig.OOMScoreAdjust == -500;
     setupKeepsBootstrapLogsOffConsole = bootstrap.StandardOutput == "journal"
       && bootstrap.StandardError == "journal";
     # Install journey, 2026-11-21: the bootstrap waited 30 s for network time.

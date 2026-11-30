@@ -142,7 +142,7 @@ in {
     };
     systemd.services.sshd = { aliases = [ "ssh.service" ]; requires = [ "tiaris-nest-first-boot.service" "tiaris-nest-firewall.service" ]; after = [ "tiaris-nest-first-boot.service" "tiaris-nest-firewall.service" ]; };
     services.nginx = import ./nginx.nix { pxeMenu = "${a.package}/share/tiaris-nest/assets/pxe-menu.png"; };
-    systemd.services.nginx = { after = [ "tiaris-nest-first-boot.service" ]; requires = [ "tiaris-nest-first-boot.service" ]; };
+    systemd.services.nginx = { after = [ "tiaris-nest-first-boot.service" ]; requires = [ "tiaris-nest-first-boot.service" ]; serviceConfig.OOMScoreAdjust = -500; };
     systemd.tmpfiles.rules = [
       "d /var/lib/tiaris-nest 0750 root tiaris-nest -"
       "d /var/cache/tiaris-nest 0755 root root -"
@@ -243,7 +243,7 @@ in {
     systemd.services.tftpd-hpa = {
       wantedBy = [ "multi-user.target" ]; after = [ "tiaris-nest-first-boot.service" "network-online.target" ]; wants = [ "network-online.target" ]; requires = [ "tiaris-nest-first-boot.service" ];
       startLimitIntervalSec = 0;
-      serviceConfig = { ExecStart = "${pkgs.tftp-hpa}/bin/in.tftpd --foreground --listen --address 0.0.0.0:69 --user tftp --secure /var/cache/tiaris-nest/tftp"; Restart = "always"; RestartSec = "5s"; };
+      serviceConfig = { ExecStart = "${pkgs.tftp-hpa}/bin/in.tftpd --foreground --listen --address 0.0.0.0:69 --user tftp --secure /var/cache/tiaris-nest/tftp"; Restart = "always"; RestartSec = "5s"; OOMScoreAdjust = -500; };
     };
     # The watchdog restarts a hung daemon: it is told the daemon lives only
     # while its own HTTP server answers on loopback (src/main.rs). Five
@@ -255,7 +255,7 @@ in {
       # vulnix scans update candidates (src/software_updates/findings.rs); its
       # NVD database is cached in /var/cache/tiaris-nest/vulnix on TIARIS_ROOT.
       path = [ pkgs.nix pkgs.gitMinimal pkgs.openssh pkgs.coreutils pkgs.iproute2 pkgs.systemd vulnix ];
-      serviceConfig = { MemoryAccounting = true; Type = "notify"; NotifyAccess = "main"; WatchdogSec = "5min"; User = "tiaris-nest"; Group = "tiaris-nest"; ExecStart = "${a.package}/bin/tiaris-nest --config /etc/tiaris-nest/config.toml serve"; Restart = "always"; RestartSec = "3s"; UMask = "0077"; NoNewPrivileges = true; PrivateTmp = true; PrivateDevices = true; ProtectSystem = "strict"; ProtectHome = true; ProtectKernelTunables = true; ProtectKernelModules = true; ProtectControlGroups = true; CapabilityBoundingSet = ""; AmbientCapabilities = ""; RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK" ]; ReadWritePaths = [ "/var/lib/tiaris-nest/state/agent" "/var/lib/tiaris-nest/state/inbox" "/var/cache/tiaris-nest" "/run/lock/tiaris-nest/maintenance.lock" "/run/tiaris-nest" ];
+      serviceConfig = { MemoryAccounting = true; OOMScoreAdjust = -500; Type = "notify"; NotifyAccess = "main"; WatchdogSec = "5min"; User = "tiaris-nest"; Group = "tiaris-nest"; ExecStart = "${a.package}/bin/tiaris-nest --config /etc/tiaris-nest/config.toml serve"; Restart = "always"; RestartSec = "3s"; UMask = "0077"; NoNewPrivileges = true; PrivateTmp = true; PrivateDevices = true; ProtectSystem = "strict"; ProtectHome = true; ProtectKernelTunables = true; ProtectKernelModules = true; ProtectControlGroups = true; CapabilityBoundingSet = ""; AmbientCapabilities = ""; RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK" ]; ReadWritePaths = [ "/var/lib/tiaris-nest/state/agent" "/var/lib/tiaris-nest/state/inbox" "/var/cache/tiaris-nest" "/run/lock/tiaris-nest/maintenance.lock" "/run/tiaris-nest" ];
         # Public console projection (console-status.json, 0644) for the root
         # tty1 kiosk. Preserved across restarts so a stopped daemon leaves a
         # visibly stale status instead of an apparent first boot.
@@ -263,7 +263,7 @@ in {
     };
     systemd.services.tiaris-nest-pxe = {
       wantedBy = [ "multi-user.target" ]; after = [ "tiaris-nest.service" ]; wants = [ "tiaris-nest.service" ];
-      serviceConfig = { ExecStart = command "pxe"; Restart = "always"; RestartSec = "5s"; RuntimeDirectory = "tiaris-nest-pxe"; RuntimeDirectoryMode = "0755"; User = "root"; UMask = "0022"; NoNewPrivileges = true; ProtectSystem = "strict"; ProtectHome = true; PrivateTmp = true; ReadWritePaths = [ "/run/tiaris-nest-pxe" ]; CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" "CAP_NET_RAW" "CAP_NET_ADMIN" "CAP_SETUID" "CAP_SETGID" "CAP_DAC_READ_SEARCH" "CAP_KILL" ]; AmbientCapabilities = [ "CAP_SETUID" ]; };
+      serviceConfig = { ExecStart = command "pxe"; Restart = "always"; RestartSec = "5s"; OOMScoreAdjust = -500; RuntimeDirectory = "tiaris-nest-pxe"; RuntimeDirectoryMode = "0755"; User = "root"; UMask = "0022"; NoNewPrivileges = true; ProtectSystem = "strict"; ProtectHome = true; PrivateTmp = true; ReadWritePaths = [ "/run/tiaris-nest-pxe" ]; CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" "CAP_NET_RAW" "CAP_NET_ADMIN" "CAP_SETUID" "CAP_SETGID" "CAP_DAC_READ_SEARCH" "CAP_KILL" ]; AmbientCapabilities = [ "CAP_SETUID" ]; };
     };
     # Computers on a network that blocks public NTP take the time from the
     # Nest (runtime/tiaris-nest-time): the clock timesyncd keeps, answered

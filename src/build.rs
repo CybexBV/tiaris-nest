@@ -301,11 +301,17 @@ async fn worker_loop(state: AppState, worker_index: usize) {
         };
         let Some(_memory_lease) = state.build_admission.try_acquire(&state.config.build) else {
             drop(_maintenance_lease);
+            if state.build_admission.has_background_reservations()
+                && matches!(db::active_build_job_count(&state.db).await, Ok(n) if n > 0)
+            {
+                state.build_admission.cancel_background();
+            }
             sleep(Duration::from_secs(2)).await;
             continue;
         };
         match db::claim_next_build_job(&state.db).await {
             Ok(Some(job)) => {
+                let _claimed_build = state.build_admission.begin_claimed_build();
                 claim_failures = 0;
                 let job_id = job.id;
                 info!(job_id, worker_index, "claimed Nest build job");

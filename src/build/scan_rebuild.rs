@@ -73,6 +73,7 @@ pub(crate) async fn rebuild_for_scan(
     let Some(_memory_lease) = state.build_admission.try_acquire(&config.build) else {
         return Ok(None);
     };
+    let _claimed_build = state.build_admission.begin_claimed_build();
     let job = db::get_build_job(&state.db, job_id)
         .await
         .map_err(|error| anyhow::anyhow!("read build job {job_id}: {error}"))?;

@@ -426,6 +426,10 @@ struct Reservations {
     count: usize,
     bytes: u64,
     baseline_used: u64,
+    claimed_builds: usize,
+    background_bytes: u64,
+    next_background_id: u64,
+    background_cancellations: Vec<(u64, tokio_util::sync::CancellationToken)>,
 }
 pub(crate) struct Lease<'a> {
     admission: &'a Admission,
@@ -442,9 +446,122 @@ impl Drop for Lease<'_> {
         state.bytes = state.bytes.saturating_sub(self.bytes);
     }
 }
+/// Marks an active, claimed build so background tasks (such as vulnix) yield
+/// immediately and do not overlap with it on 8 GiB hosts.
+pub(crate) struct ClaimedBuildGuard<'a> {
+    admission: &'a Admission,
+}
+impl Drop for ClaimedBuildGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.claimed_builds = state.claimed_builds.saturating_sub(1);
+    }
+}
+/// Non-build memory reservation for advisory background work (`vulnix`).
+/// Does not consume a build slot and is cancelled as soon as a real build starts.
+pub(crate) struct BackgroundLease<'a> {
+    admission: &'a Admission,
+    id: u64,
+    bytes: u64,
+    cancellation: tokio_util::sync::CancellationToken,
+}
+impl BackgroundLease<'_> {
+    pub(crate) fn cancellation(&self) -> &tokio_util::sync::CancellationToken {
+        &self.cancellation
+    }
+}
+impl Drop for BackgroundLease<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.background_bytes = state.background_bytes.saturating_sub(self.bytes);
+        state.background_cancellations.retain(|(id, _)| *id != self.id);
+    }
+}
 impl Admission {
     pub(crate) fn try_acquire(&self, config: &crate::config::BuildConfig) -> Option<Lease<'_>> {
         self.try_sample(config, &memory_snapshot())
+    }
+    pub(crate) fn try_acquire_background(
+        &self,
+        config: &crate::config::BuildConfig,
+        reserve_bytes: u64,
+    ) -> Option<BackgroundLease<'_>> {
+        self.try_sample_background(config, reserve_bytes, &memory_snapshot())
+    }
+    pub(crate) fn begin_claimed_build(&self) -> ClaimedBuildGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.claimed_builds = state.claimed_builds.saturating_add(1);
+        for (_, token) in &state.background_cancellations {
+            token.cancel();
+        }
+        ClaimedBuildGuard { admission: self }
+    }
+    pub(crate) fn has_claimed_builds(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claimed_builds
+            > 0
+    }
+    pub(crate) fn has_background_reservations(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .background_cancellations
+            .is_empty()
+    }
+    pub(crate) fn cancel_background(&self) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, token) in &state.background_cancellations {
+            token.cancel();
+        }
+    }
+    fn try_sample_background(
+        &self,
+        config: &crate::config::BuildConfig,
+        reserve_bytes: u64,
+        snapshot: &Snapshot,
+    ) -> Option<BackgroundLease<'_>> {
+        let host_available = snapshot.guest_available_bytes?;
+        let mut available = host_available;
+        let mut full_pressure = snapshot.guest_pressure.full_avg10.unwrap_or(0.0);
+        for cgroup in [&snapshot.service_cgroup, &snapshot.nix_daemon_cgroup]
+            .into_iter()
+            .flatten()
+        {
+            available = available.min(cgroup.available_bytes.unwrap_or(u64::MAX));
+            full_pressure = full_pressure.max(cgroup.pressure.full_avg10.unwrap_or(0.0));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let required = reserve_bytes.saturating_add(config.serving_memory_reserve_bytes);
+        if state.claimed_builds > 0
+            || full_pressure >= config.memory_pressure_full_percent as f64
+            || available.saturating_sub(state.background_bytes) < required
+        {
+            return None;
+        }
+        state.next_background_id = state.next_background_id.wrapping_add(1);
+        let id = state.next_background_id;
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        state.background_bytes = state.background_bytes.saturating_add(reserve_bytes);
+        state
+            .background_cancellations
+            .push((id, cancellation.clone()));
+        Some(BackgroundLease {
+            admission: self,
+            id,
+            bytes: reserve_bytes,
+            cancellation,
+        })
     }
     fn try_sample(
         &self,
@@ -589,6 +706,63 @@ mod tests {
         assert_eq!(stats.available_bytes, Some(300));
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn background_reservations_yield_to_claimed_builds_without_consuming_build_slots() {
+        let config = crate::config::BuildConfig {
+            max_concurrent_builds: 1,
+            serving_memory_reserve_bytes: 2 * GIB,
+            ..Default::default()
+        };
+        let admission = Admission::default();
+        let mut sample = Snapshot {
+            guest_total_bytes: Some(8 * GIB),
+            guest_available_bytes: Some(6 * GIB),
+            ..Default::default()
+        };
+        // Advisory background work fits within available RAM minus serving reserve.
+        let bg = admission
+            .try_sample_background(&config, 3 * GIB, &sample)
+            .unwrap();
+        assert!(admission.has_background_reservations());
+        assert!(!bg.cancellation().is_cancelled());
+        // A second overlapping background reservation exceeds available memory.
+        assert!(
+            admission
+                .try_sample_background(&config, 3 * GIB, &sample)
+                .is_none()
+        );
+        // Background work never consumes a build slot.
+        let build_lease = admission.try_sample(&config, &sample).unwrap();
+        // Claiming a real build immediately cancels background work and blocks new ones.
+        let claimed = admission.begin_claimed_build();
+        assert!(bg.cancellation().is_cancelled());
+        assert!(admission.has_claimed_builds());
+        drop(bg);
+        assert!(!admission.has_background_reservations());
+        assert!(
+            admission
+                .try_sample_background(&config, 3 * GIB, &sample)
+                .is_none()
+        );
+        drop(claimed);
+        drop(build_lease);
+        assert!(!admission.has_claimed_builds());
+        // Low memory or high pressure defers background work.
+        sample.guest_available_bytes = Some(4 * GIB);
+        assert!(
+            admission
+                .try_sample_background(&config, 3 * GIB, &sample)
+                .is_none()
+        );
+        sample.guest_available_bytes = Some(6 * GIB);
+        sample.guest_pressure.full_avg10 = Some(10.0);
+        assert!(
+            admission
+                .try_sample_background(&config, 3 * GIB, &sample)
+                .is_none()
+        );
+    }
+
     #[test]
     fn missing_evidence_is_null_and_live_sample_is_plausible() {
         assert_eq!(bytes("", "VmRSS"), None);

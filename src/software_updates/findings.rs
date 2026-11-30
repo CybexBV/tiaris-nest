@@ -53,7 +53,11 @@ use crate::state_files;
 use tokio::{sync::Notify, time::sleep};
 use tracing::{info, warn};
 
-use crate::{AppState, config::AppConfig, subprocess::run_bounded_command};
+use crate::{
+    AppState,
+    config::AppConfig,
+    subprocess::{run_bounded_command, run_cancellable_command},
+};
 
 /// Report limits of Manage (`docs/api.md`): a lane or finding beyond them is
 /// dropped whole, so Nest never sends more.
@@ -73,6 +77,9 @@ const MAX_ATTEMPTS: i64 = 3;
 /// 50 seconds and 2.5 GiB resident on The Beast for the full feed).
 const VULNIX_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 const VULNIX_MEMORY_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const VULNIX_MIN_MEMORY_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const VULNIX_RESERVE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+const VULNIX_LARGE_HOST_RAM_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 const VULNIX_STDOUT_MAX_BYTES: usize = 64 * 1024 * 1024;
 const VULNIX_STDERR_MAX_BYTES: usize = 64 * 1024;
 const VULNIX_CACHE_DIR: &str = "vulnix";
@@ -491,10 +498,24 @@ impl Scanner {
             vulnix_cache: vulnix_cache_dir(config),
             public_cache: PUBLIC_CACHE.to_string(),
             software_cache: crate::software_cache::current_access(&config.paths.data_dir),
-            memory_limit_bytes: VULNIX_MEMORY_LIMIT_BYTES,
+            memory_limit_bytes: vulnix_memory_limit_bytes(crate::resources::capacity()),
             rebuild: None,
         }
     }
+}
+
+/// Scales vulnix's RLIMIT_AS cap below 8 GiB on 8 GiB hosts while preserving
+/// the full 8 GiB bound on hosts with 12 GiB or more RAM.
+fn vulnix_memory_limit_bytes(capacity: Option<(u64, u64)>) -> u64 {
+    let Some((ram, _swap)) = capacity else {
+        return VULNIX_MEMORY_LIMIT_BYTES;
+    };
+    if ram >= VULNIX_LARGE_HOST_RAM_BYTES {
+        return VULNIX_MEMORY_LIMIT_BYTES;
+    }
+    ram.saturating_mul(65)
+        .saturating_div(100)
+        .clamp(VULNIX_MIN_MEMORY_LIMIT_BYTES, VULNIX_MEMORY_LIMIT_BYTES)
 }
 
 /// Keeps vulnix's disposable NVD database on the large cache filesystem
@@ -1021,15 +1042,44 @@ async fn scan(
             result: ScanResult::Deferred,
         });
     }
-    let entries = match run_vulnix(scanner, &[&release_path, &candidate_path]).await {
-        Ok(entries) => entries,
-        Err(error) => {
-            return Ok(ScanOutcome::failed(
-                release_job_id,
-                ScanFailure::new(REASON_SCAN_FAILED, format!("{error:#}")),
-            ));
+    let background_lease = match scanner.rebuild.as_ref() {
+        Some(state) => {
+            let Some(lease) = state
+                .build_admission
+                .try_acquire_background(&state.config.build, VULNIX_RESERVE_BYTES)
+            else {
+                return Ok(ScanOutcome {
+                    release_job_id,
+                    result: ScanResult::Deferred,
+                });
+            };
+            Some(lease)
         }
+        None => None,
     };
+    let fallback_cancellation = tokio_util::sync::CancellationToken::new();
+    let cancellation = background_lease
+        .as_ref()
+        .map_or(&fallback_cancellation, |lease| lease.cancellation());
+    let entries =
+        match run_vulnix_cancellable(scanner, &[&release_path, &candidate_path], cancellation).await
+        {
+            Ok(entries) => entries,
+            Err(_) if cancellation.is_cancelled() => {
+                info!("deferring software update scan because a Blueprint build started");
+                return Ok(ScanOutcome {
+                    release_job_id,
+                    result: ScanResult::Deferred,
+                });
+            }
+            Err(error) => {
+                return Ok(ScanOutcome::failed(
+                    release_job_id,
+                    ScanFailure::new(REASON_SCAN_FAILED, format!("{error:#}")),
+                ));
+            }
+        };
+    drop(background_lease);
     let (release_advisories, candidate_advisories) =
         attribute(entries, &release_derivations, &candidate_derivations);
     let fixed = fixed_advisories(&release_advisories, &candidate_advisories);
@@ -1280,18 +1330,29 @@ async fn valid_derivations(
 /// `vulnix --json --closure` of the closures at idle priority, in one run:
 /// vulnix refreshes its NVD data before it scans, so separate runs could
 /// judge them by different data.
+#[cfg(test)]
 async fn run_vulnix(scanner: &Scanner, paths: &[&str]) -> Result<Vec<VulnixEntry>> {
+    run_vulnix_cancellable(scanner, paths, &tokio_util::sync::CancellationToken::new()).await
+}
+
+async fn run_vulnix_cancellable(
+    scanner: &Scanner,
+    paths: &[&str],
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<VulnixEntry>> {
     create_private_dir(&scanner.vulnix_cache)?;
     let mut command = scanner.command(&scanner.vulnix);
     command.args(["--json", "--closure", "--cache-dir"]);
     command.arg(&scanner.vulnix_cache);
     command.args(paths);
-    let output = run_bounded_command(
+    let output = run_cancellable_command(
         command,
         VULNIX_TIMEOUT,
         VULNIX_STDOUT_MAX_BYTES,
         VULNIX_STDERR_MAX_BYTES,
         "vulnix scan",
+        cancellation,
+        false,
     )
     .await?;
     // vulnix exits 0 without findings, 2 with findings and also 2 on its own
