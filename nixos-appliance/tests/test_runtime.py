@@ -1107,7 +1107,8 @@ class SelfCacheTrust(unittest.TestCase):
         checks = json.loads(result.stdout)
         self.assertEqual(set(checks), {
             'selfCacheFirst', 'includeIsOptional', 'ownKeyNotInStaticTrust', 'trustRunsAsRoot',
-            'trustFollowsKeyChanges', 'exportLayoutOwnedByNest', 'recoveryMediaUnchanged'})
+            'trustFollowsKeyChanges', 'exportLayoutOwnedByNest', 'recoveryMediaUnchanged',
+            'boundedNegativeNarinfoTtl'})
         self.assertTrue(all(value is True for value in checks.values()), checks)
 
     def paths(self, directory):

@@ -34,4 +34,5 @@ in {
   ];
   recoveryMediaUnchanged = setup.nix.settings.substituters == []
     && builtins.match ".*nix-self-cache.*" setup.nix.extraOptions == null;
+  boundedNegativeNarinfoTtl = installed.nix.settings.narinfo-cache-negative-ttl == 60;
 }

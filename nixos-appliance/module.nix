@@ -108,6 +108,9 @@ in {
         "cache.tiaris.com-1:xIrpkpeFBAzhhUQojSWqkpAWTwGoW4HtUEtHAcd4taY="
       ];
       netrc-file = "/var/lib/tiaris-nest/state/agent/software-cache.netrc";
+      # Bound negative narinfo caching so a freshly received or renewed
+      # software-cache token takes effect within a minute instead of an hour.
+      narinfo-cache-negative-ttl = 60;
       require-sigs = true;
       experimental-features = [ "nix-command" "flakes" ]; # existing Blueprint jobs use governed flakes
       auto-optimise-store = false; # source exposure explicitly preserves nlink=1
