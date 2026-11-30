@@ -1287,3 +1287,29 @@ fn vulnix_memory_limit_scales_below_8gib_on_8gib_hosts() {
         VULNIX_MIN_MEMORY_LIMIT_BYTES
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn vulnix_lower_priority_raises_oom_score_adj() {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = crate::nix_command::std_command("cat");
+    command.arg("/proc/self/oom_score_adj");
+    // SAFETY: `lower_priority` calls only async-signal-safe syscalls.
+    unsafe {
+        command.pre_exec(|| {
+            lower_priority(VULNIX_MEMORY_LIMIT_BYTES);
+            Ok(())
+        });
+    }
+    let output = command.output().expect("cat /proc/self/oom_score_adj");
+    assert!(output.status.success());
+    let score: i32 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("integer oom_score_adj");
+    assert!(
+        score >= 300,
+        "expected vulnix child oom_score_adj >= 300, got {score}"
+    );
+}

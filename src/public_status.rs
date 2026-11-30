@@ -4,7 +4,7 @@
 //! presentation only, so every caller treats a failed write as best-effort.
 use anyhow::{Context, Result, bail};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
@@ -32,6 +32,7 @@ pub(crate) fn write_public_json(path: &Path, body: &[u8], maximum: usize) -> Res
         }
     }
     if crate::state_files::regular_file_matches(path, body, 0o644) {
+        crate::state_files::ensure_parent_dir_synced(parent)?;
         return Ok(());
     }
     let name = path
@@ -52,7 +53,7 @@ pub(crate) fn write_public_json(path: &Path, body: &[u8], maximum: usize) -> Res
         file.write_all(body)?;
         file.sync_all()?;
         fs::rename(&temporary, path).with_context(|| format!("replace {}", path.display()))?;
-        File::open(parent)?.sync_all()?;
+        crate::state_files::sync_parent_dir(parent)?;
         Ok(())
     })();
     if result.is_err() {

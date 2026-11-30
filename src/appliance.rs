@@ -239,6 +239,7 @@ fn write_atomic_json(path: &Path, value: &impl Serialize, mode: u32) -> Result<(
             || path.starts_with("/var/lib/tiaris-nest/status"));
     let expected_owner = root_group_nest.then_some((0, 985));
     if crate::state_files::regular_file_matches_owner(path, &body, mode & 0o777, expected_owner) {
+        crate::state_files::ensure_parent_dir_synced(parent)?;
         return Ok(());
     }
     let temporary = parent.join(format!(
@@ -272,8 +273,7 @@ fn write_atomic_json(path: &Path, value: &impl Serialize, mode: u32) -> Result<(
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
-    fs::File::open(path)?.sync_all()?;
-    Ok(())
+    crate::state_files::sync_parent_dir(path)
 }
 
 fn canonical_base64(value: &str, expected_length: usize) -> Result<Vec<u8>> {

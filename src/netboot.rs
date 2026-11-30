@@ -1199,17 +1199,23 @@ async fn import_bundle_reporting(
     let _ = fs::set_permissions(&staging_root, fs::Permissions::from_mode(0o700));
     tokio_fs::create_dir_all(&public_root).await?;
     tokio_fs::create_dir_all(&extraction_root).await?;
+    let part = transport::partial_path(&staging_root, descriptor, bundle_transport_url)?;
+    transport::discard_other_partials(&staging_root, descriptor, &part).await?;
+    if legacy_staging_root != staging_root && legacy_staging_root.is_dir() {
+        let _ = transport::discard_other_partials(&legacy_staging_root, descriptor, &part).await;
+    }
+    let existing_partial_bytes = reusable_partial_len(&part, descriptor.size_bytes).await;
+    let remaining_download_bytes = descriptor.size_bytes.saturating_sub(existing_partial_bytes);
     let expanded_bytes = expected_expanded_runtime_bytes(descriptor)?;
     if fs::metadata(&staging_root)?.dev() == fs::metadata(&public_root)?.dev() {
-        let peak_bytes = descriptor
-            .size_bytes
+        let peak_bytes = remaining_download_bytes
             .checked_add(expanded_bytes)
             .ok_or_else(|| anyhow!("workstation netboot import size overflow"))?;
         crate::disk::ensure_headroom(&staging_root, peak_bytes, "workstation netboot import")?;
     } else {
         crate::disk::ensure_headroom(
             &staging_root,
-            descriptor.size_bytes,
+            remaining_download_bytes,
             "workstation netboot download",
         )?;
         crate::disk::ensure_headroom(
@@ -1220,11 +1226,6 @@ async fn import_bundle_reporting(
     }
 
     show("downloading", 1, 0).await?;
-    let part = transport::partial_path(&staging_root, descriptor, bundle_transport_url)?;
-    transport::discard_other_partials(&staging_root, descriptor, &part).await?;
-    if legacy_staging_root != staging_root && legacy_staging_root.is_dir() {
-        let _ = transport::discard_other_partials(&legacy_staging_root, descriptor, &part).await;
-    }
     let streamed_sha256 =
         download_bundle_reporting(state, descriptor, &part, bundle_transport_url, report).await?;
     show("verifying", 70, descriptor.size_bytes).await?;
@@ -1391,6 +1392,21 @@ async fn download_bundle(
 /// Download `descriptor` into `part`, returning `Some(sha256)` when the entire
 /// file was streamed from byte 0 (so the caller can skip a redundant full-file
 /// re-read), or `None` when resuming or reusing existing bytes.
+async fn reusable_partial_len(part: &Path, expected_size: u64) -> u64 {
+    match tokio_fs::symlink_metadata(part).await {
+        Ok(metadata)
+            if metadata.file_type().is_file()
+                && metadata.nlink() == 1
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.permissions().mode() & 0o777 == 0o600
+                && metadata.len() <= expected_size =>
+        {
+            metadata.len()
+        }
+        _ => 0,
+    }
+}
+
 async fn download_bundle_reporting(
     state: &AppState,
     descriptor: &WorkstationNetbootDescriptor,

@@ -290,10 +290,12 @@ pub fn spawn(state: AppState, _: crate::software_updates::OlderNestsCommitsTaken
 
 async fn worker_loop(state: AppState, worker_index: usize) {
     let mut claim_failures: u32 = 0;
+    let mut pending_build = None;
     loop {
         let _maintenance_lease = match crate::maintenance::acquire_build_lease().await {
             Ok(lease) => lease,
             Err(error) => {
+                pending_build = None;
                 warn!(%error, "build admission barrier unavailable");
                 sleep(Duration::from_secs(5)).await;
                 continue;
@@ -304,14 +306,29 @@ async fn worker_loop(state: AppState, worker_index: usize) {
             if state.build_admission.has_background_reservations()
                 && matches!(db::active_build_job_count(&state.db).await, Ok(n) if n > 0)
             {
-                state.build_admission.cancel_background();
+                if pending_build.is_none() {
+                    pending_build = Some(state.build_admission.begin_pending_build());
+                }
+                let drained = state
+                    .build_admission
+                    .wait_for_background_yield(Duration::from_secs(5))
+                    .await;
+                if drained {
+                    continue;
+                }
             }
+            pending_build = None;
             sleep(Duration::from_secs(2)).await;
             continue;
         };
+        pending_build = None;
         match db::claim_next_build_job(&state.db).await {
             Ok(Some(job)) => {
                 let _claimed_build = state.build_admission.begin_claimed_build();
+                state
+                    .build_admission
+                    .wait_for_background_yield(Duration::from_secs(5))
+                    .await;
                 claim_failures = 0;
                 let job_id = job.id;
                 info!(job_id, worker_index, "claimed Nest build job");

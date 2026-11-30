@@ -384,22 +384,27 @@ pub fn spawn(state: crate::AppState, evidence_path: PathBuf) {
                 .unwrap_or_default()
             };
             snapshot.service_restarts = restarts;
-            if let Ok(active) = sqlx::query_as::<_, (i64, Option<String>)>(
+            match sqlx::query_as::<_, (i64, Option<String>)>(
                 "SELECT id, progress_stage FROM nest_build_jobs WHERE status = 'running' ORDER BY id DESC LIMIT 16")
                 .fetch_all(&pool).await {
-                saw_running_builds = !active.is_empty();
-                let mut phases = PHASES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-                for (job_id, stage) in active {
-                    let phase = stage.unwrap_or_else(|| "preparing".into());
-                    let peak = phases.entry((job_id, phase.clone())).or_insert_with(|| PhasePeak {job_id, phase, ..Default::default()});
-                    peak.samples += 1;
-                    peak.process_rss_bytes = peak.process_rss_bytes.max(snapshot.process_rss_bytes);
-                    peak.service_current_bytes = peak.service_current_bytes.max(snapshot.service_cgroup.as_ref().and_then(|c| c.current_bytes));
-                    peak.nix_daemon_current_bytes = peak.nix_daemon_current_bytes.max(snapshot.nix_daemon_cgroup.as_ref().and_then(|c| c.current_bytes));
-                    peak.guest_used_bytes = peak.guest_used_bytes.max(snapshot.guest_total_bytes.zip(snapshot.guest_available_bytes).map(|(total, available)| total.saturating_sub(available)));
+                Ok(active) => {
+                    saw_running_builds = !active.is_empty();
+                    let mut phases = PHASES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+                    for (job_id, stage) in active {
+                        let phase = stage.unwrap_or_else(|| "preparing".into());
+                        let peak = phases.entry((job_id, phase.clone())).or_insert_with(|| PhasePeak {job_id, phase, ..Default::default()});
+                        peak.samples += 1;
+                        peak.process_rss_bytes = peak.process_rss_bytes.max(snapshot.process_rss_bytes);
+                        peak.service_current_bytes = peak.service_current_bytes.max(snapshot.service_cgroup.as_ref().and_then(|c| c.current_bytes));
+                        peak.nix_daemon_current_bytes = peak.nix_daemon_current_bytes.max(snapshot.nix_daemon_cgroup.as_ref().and_then(|c| c.current_bytes));
+                        peak.guest_used_bytes = peak.guest_used_bytes.max(snapshot.guest_total_bytes.zip(snapshot.guest_available_bytes).map(|(total, available)| total.saturating_sub(available)));
+                    }
+                    while phases.len() > 128 { phases.pop_first(); }
+                    snapshot.build_phase_peaks = phases.values().cloned().collect();
                 }
-                while phases.len() > 128 { phases.pop_first(); }
-                snapshot.build_phase_peaks = phases.values().cloned().collect();
+                Err(_) => {
+                    saw_running_builds = false;
+                }
             }
             if full_sample {
                 if let Ok(bytes) = serde_json::to_vec(&snapshot) {
@@ -441,12 +446,14 @@ pub(crate) fn capacity() -> Option<(u64, u64)> {
 #[derive(Default)]
 pub(crate) struct Admission {
     state: Mutex<Reservations>,
+    background_released: tokio::sync::Notify,
 }
 #[derive(Default)]
 struct Reservations {
     count: usize,
     bytes: u64,
     baseline_used: u64,
+    pending_builds: usize,
     claimed_builds: usize,
     background_bytes: u64,
     next_background_id: u64,
@@ -465,6 +472,21 @@ impl Drop for Lease<'_> {
             .unwrap_or_else(|e| e.into_inner());
         state.count = state.count.saturating_sub(1);
         state.bytes = state.bytes.saturating_sub(self.bytes);
+    }
+}
+/// Blocks new background tasks while a queued build is waiting for an active
+/// background scan to yield and release its memory before memory is resampled.
+pub(crate) struct PendingBuildGuard<'a> {
+    admission: &'a Admission,
+}
+impl Drop for PendingBuildGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.pending_builds = state.pending_builds.saturating_sub(1);
     }
 }
 /// Marks an active, claimed build so background tasks (such as vulnix) yield
@@ -497,15 +519,21 @@ impl BackgroundLease<'_> {
 }
 impl Drop for BackgroundLease<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .admission
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state.background_bytes = state.background_bytes.saturating_sub(self.bytes);
-        state
-            .background_cancellations
-            .retain(|(id, _)| *id != self.id);
+        let drained = {
+            let mut state = self
+                .admission
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.background_bytes = state.background_bytes.saturating_sub(self.bytes);
+            state
+                .background_cancellations
+                .retain(|(id, _)| *id != self.id);
+            state.background_cancellations.is_empty()
+        };
+        if drained {
+            self.admission.background_released.notify_waiters();
+        }
     }
 }
 impl Admission {
@@ -518,6 +546,14 @@ impl Admission {
         reserve_bytes: u64,
     ) -> Option<BackgroundLease<'_>> {
         self.try_sample_background(config, reserve_bytes, &memory_snapshot())
+    }
+    pub(crate) fn begin_pending_build(&self) -> PendingBuildGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending_builds = state.pending_builds.saturating_add(1);
+        for (_, token) in &state.background_cancellations {
+            token.cancel();
+        }
+        PendingBuildGuard { admission: self }
     }
     pub(crate) fn begin_claimed_build(&self) -> ClaimedBuildGuard<'_> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -542,10 +578,22 @@ impl Admission {
             .background_cancellations
             .is_empty()
     }
-    pub(crate) fn cancel_background(&self) {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, token) in &state.background_cancellations {
-            token.cancel();
+    pub(crate) async fn wait_for_background_yield(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.background_released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.has_background_reservations() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return !self.has_background_reservations();
+            }
         }
     }
     fn try_sample_background(
@@ -566,7 +614,9 @@ impl Admission {
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let required = reserve_bytes.saturating_add(config.serving_memory_reserve_bytes);
-        if state.claimed_builds > 0
+        if state.count > 0
+            || state.pending_builds > 0
+            || state.claimed_builds > 0
             || full_pressure >= config.memory_pressure_full_percent as f64
             || available.saturating_sub(state.background_bytes) < required
         {
@@ -633,11 +683,13 @@ impl Admission {
         if state.count == 0 {
             state.baseline_used = used;
         }
-        // Only charge the unconsumed portion of existing reservations. Already
-        // resident builders are reflected in MemAvailable/cgroup.current.
+        // Only charge the unconsumed portion of existing build reservations
+        // plus active background reservations (such as a starting vulnix scan).
+        // Already resident builders are reflected in MemAvailable/cgroup.current.
         let unconsumed = state
             .bytes
-            .saturating_sub(used.saturating_sub(state.baseline_used));
+            .saturating_sub(used.saturating_sub(state.baseline_used))
+            .saturating_add(state.background_bytes);
         let required = config
             .memory_per_build_bytes
             .saturating_add(config.serving_memory_reserve_bytes);
@@ -754,14 +806,24 @@ mod tests {
                 .try_sample_background(&config, 3 * GIB, &sample)
                 .is_none()
         );
-        // Background work never consumes a build slot.
-        let build_lease = admission.try_sample(&config, &sample).unwrap();
-        // Claiming a real build immediately cancels background work and blocks new ones.
-        let claimed = admission.begin_claimed_build();
+        // Background work accounts for its reservation on tight 8 GiB hosts so
+        // a build cancels the scan and resamples after the scan exits.
+        assert!(admission.try_sample(&config, &sample).is_none());
+        let pending = admission.begin_pending_build();
         assert!(bg.cancellation().is_cancelled());
-        assert!(admission.has_claimed_builds());
+        // New background scans stay blocked while a build is pending.
         drop(bg);
         assert!(!admission.has_background_reservations());
+        assert!(
+            admission
+                .try_sample_background(&config, 3 * GIB, &sample)
+                .is_none()
+        );
+        // Once the background scan releases its lease, the build admits cleanly.
+        let build_lease = admission.try_sample(&config, &sample).unwrap();
+        let claimed = admission.begin_claimed_build();
+        drop(pending);
+        assert!(admission.has_claimed_builds());
         assert!(
             admission
                 .try_sample_background(&config, 3 * GIB, &sample)
@@ -770,6 +832,21 @@ mod tests {
         drop(claimed);
         drop(build_lease);
         assert!(!admission.has_claimed_builds());
+        // On a host with ample headroom, background work still never consumes a build slot.
+        let roomy = Snapshot {
+            guest_total_bytes: Some(16 * GIB),
+            guest_available_bytes: Some(12 * GIB),
+            ..Default::default()
+        };
+        let roomy_bg = admission
+            .try_sample_background(&config, 3 * GIB, &roomy)
+            .unwrap();
+        let roomy_build = admission.try_sample(&config, &roomy).unwrap();
+        let roomy_claimed = admission.begin_claimed_build();
+        assert!(roomy_bg.cancellation().is_cancelled());
+        drop(roomy_bg);
+        drop(roomy_claimed);
+        drop(roomy_build);
         // Low memory or high pressure defers background work.
         sample.guest_available_bytes = Some(4 * GIB);
         assert!(
@@ -784,6 +861,35 @@ mod tests {
                 .try_sample_background(&config, 3 * GIB, &sample)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_background_yield_wakes_as_soon_as_background_lease_drops() {
+        let config = crate::config::BuildConfig {
+            max_concurrent_builds: 1,
+            serving_memory_reserve_bytes: 2 * GIB,
+            ..Default::default()
+        };
+        let admission = std::sync::Arc::new(Admission::default());
+        let sample = Snapshot {
+            guest_total_bytes: Some(8 * GIB),
+            guest_available_bytes: Some(6 * GIB),
+            ..Default::default()
+        };
+        let bg = admission
+            .try_sample_background(&config, 3 * GIB, &sample)
+            .unwrap();
+        let token = bg.cancellation().clone();
+        let waiter_admission = admission.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_admission
+                .wait_for_background_yield(Duration::from_secs(2))
+                .await
+        });
+        let _pending = admission.begin_pending_build();
+        assert!(token.is_cancelled());
+        drop(bg);
+        assert!(waiter.await.unwrap());
     }
 
     #[test]

@@ -741,14 +741,11 @@ fn cached_system_label() -> Option<String> {
         .clone()
 }
 
-fn cached_boot_time() -> Option<DateTime<Utc>> {
-    static BOOT_TIME: OnceLock<Option<DateTime<Utc>>> = OnceLock::new();
-    *BOOT_TIME.get_or_init(|| {
-        fs::read_to_string("/proc/stat")
-            .ok()
-            .as_deref()
-            .and_then(parse_boot_time)
-    })
+fn read_boot_time() -> Option<DateTime<Utc>> {
+    fs::read_to_string("/proc/stat")
+        .ok()
+        .as_deref()
+        .and_then(parse_boot_time)
 }
 
 fn observe_identity(state: &AppState) -> Identity {
@@ -763,7 +760,7 @@ fn observe_identity(state: &AppState) -> Identity {
         address: runtime_ipv4(&state.runtime_settings().public_base_url),
         interface,
         system: cached_system_label(),
-        booted_at: cached_boot_time(),
+        booted_at: read_boot_time(),
     }
 }
 
