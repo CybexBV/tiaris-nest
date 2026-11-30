@@ -12,7 +12,7 @@ const FILE: &str = "assist-turn.json";
 const STATUS_DIR: &str = "/run/tiaris-nest-turn";
 const MAX_BYTES: u64 = 4096;
 const PORT: u16 = 3478;
-const RELAY_PORTS: [u16; 2] = [61000, 61040];
+pub(crate) const RELAY_PORTS: [u16; 2] = [61000, 61040];
 
 pub(crate) fn shipped() -> bool {
     crate::appliance::nixos::is_nixos()

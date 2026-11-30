@@ -214,6 +214,14 @@ class NestActivity(unittest.TestCase):
             self.assertFalse(self.idle(self.write(directory, idle_since='2026-09-23T11:51:00Z')))
             self.assertFalse(self.idle(self.write(directory, idle_since=None, busy=['computers_starting'])))
             self.assertFalse(self.idle(self.write(directory, busy=['building_apps'])))
+            with patch.object(window, 'UID', os.getuid()):
+                is_idle, why = window.activity(
+                    self.now,
+                    self.write(directory, idle_since=None, busy=['remote_assistance']),
+                    lambda: 7200,
+                )
+            self.assertFalse(is_idle)
+            self.assertEqual(why, 'a remote assistance session is open')
 
     def test_a_missing_stale_or_forged_report_waits_for_uptime(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1099,7 +1107,8 @@ class SelfCacheTrust(unittest.TestCase):
         checks = json.loads(result.stdout)
         self.assertEqual(set(checks), {
             'selfCacheFirst', 'includeIsOptional', 'ownKeyNotInStaticTrust', 'trustRunsAsRoot',
-            'trustFollowsKeyChanges', 'exportLayoutOwnedByNest', 'recoveryMediaUnchanged'})
+            'trustFollowsKeyChanges', 'exportLayoutOwnedByNest', 'recoveryMediaUnchanged',
+            'boundedNegativeNarinfoTtl'})
         self.assertTrue(all(value is True for value in checks.values()), checks)
 
     def paths(self, directory):
