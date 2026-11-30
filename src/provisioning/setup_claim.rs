@@ -27,7 +27,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
 use reqwest::{Method, StatusCode, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1240,7 +1239,7 @@ pub(super) struct Registration {
 impl Registration {
     fn generate() -> Self {
         Self {
-            key: SigningKey::generate(&mut OsRng),
+            key: super::new_signing_key(),
             id: None,
         }
     }

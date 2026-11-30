@@ -26,7 +26,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 hex = "0.4"
 # Wraps response bodies to count downloads in flight (already in the graph through axum).
 http-body = "1"
