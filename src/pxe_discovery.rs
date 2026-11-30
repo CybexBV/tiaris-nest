@@ -144,9 +144,10 @@ fn persist_at_timestamp(
                 && doc.get("bootloader_filename").and_then(Value::as_str)
                     == Some(bootloader_filename);
             let heartbeat_fresh = desired.is_none()
-                || doc.get("received_at").and_then(Value::as_i64).is_some_and(
-                    |at| at <= now && now - at < HEARTBEAT_REFRESH_INTERVAL_SECONDS,
-                );
+                || doc
+                    .get("received_at")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|at| at <= now && now - at < HEARTBEAT_REFRESH_INTERVAL_SECONDS);
             if same_content && heartbeat_fresh {
                 return Ok(());
             }

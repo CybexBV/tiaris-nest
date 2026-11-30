@@ -503,7 +503,9 @@ impl Drop for BackgroundLease<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         state.background_bytes = state.background_bytes.saturating_sub(self.bytes);
-        state.background_cancellations.retain(|(id, _)| *id != self.id);
+        state
+            .background_cancellations
+            .retain(|(id, _)| *id != self.id);
     }
 }
 impl Admission {

@@ -236,7 +236,8 @@ fn resources_evidence_path_with(
         {
             use std::os::unix::ffi::OsStrExt;
             let first = value.as_bytes().split(|&b| b == b':').next()?;
-            (!first.is_empty()).then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(first)))
+            (!first.is_empty())
+                .then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(first)))
         }
         #[cfg(not(unix))]
         {

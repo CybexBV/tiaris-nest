@@ -1061,24 +1061,28 @@ async fn scan(
     let cancellation = background_lease
         .as_ref()
         .map_or(&fallback_cancellation, |lease| lease.cancellation());
-    let entries =
-        match run_vulnix_cancellable(scanner, &[&release_path, &candidate_path], cancellation).await
-        {
-            Ok(entries) => entries,
-            Err(_) if cancellation.is_cancelled() => {
-                info!("deferring software update scan because a Blueprint build started");
-                return Ok(ScanOutcome {
-                    release_job_id,
-                    result: ScanResult::Deferred,
-                });
-            }
-            Err(error) => {
-                return Ok(ScanOutcome::failed(
-                    release_job_id,
-                    ScanFailure::new(REASON_SCAN_FAILED, format!("{error:#}")),
-                ));
-            }
-        };
+    let entries = match run_vulnix_cancellable(
+        scanner,
+        &[&release_path, &candidate_path],
+        cancellation,
+    )
+    .await
+    {
+        Ok(entries) => entries,
+        Err(_) if cancellation.is_cancelled() => {
+            info!("deferring software update scan because a Blueprint build started");
+            return Ok(ScanOutcome {
+                release_job_id,
+                result: ScanResult::Deferred,
+            });
+        }
+        Err(error) => {
+            return Ok(ScanOutcome::failed(
+                release_job_id,
+                ScanFailure::new(REASON_SCAN_FAILED, format!("{error:#}")),
+            ));
+        }
+    };
     drop(background_lease);
     let (release_advisories, candidate_advisories) =
         attribute(entries, &release_derivations, &candidate_derivations);

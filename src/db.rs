@@ -2392,13 +2392,12 @@ pub async fn replace_managed_cache_protections(
             normalized.push((artifact_type, hash));
         }
     }
-    let existing: std::collections::BTreeSet<(String, String)> = sqlx::query_as(
-        "SELECT artifact_type, hash FROM managed_cache_protections",
-    )
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
+    let existing: std::collections::BTreeSet<(String, String)> =
+        sqlx::query_as("SELECT artifact_type, hash FROM managed_cache_protections")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
     if (complete && existing == desired) || (!complete && desired.is_subset(&existing)) {
         return Ok(());
     }

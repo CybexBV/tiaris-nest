@@ -1332,9 +1332,9 @@ async fn sync_nest_foundation(
             };
             let now = Utc::now().timestamp();
             let contract_changed = managed.last_peer_contract != Some(peer);
-            let refresh_due = managed.last_peer_contract_at.is_none_or(|at| {
-                now < at || now - at >= PEER_CONTRACT_REFRESH_INTERVAL_SECONDS
-            });
+            let refresh_due = managed
+                .last_peer_contract_at
+                .is_none_or(|at| now < at || now - at >= PEER_CONTRACT_REFRESH_INTERVAL_SECONDS);
             if contract_changed || refresh_due {
                 managed.last_peer_contract = Some(peer);
                 managed.last_peer_contract_at = Some(now);
@@ -2585,12 +2585,8 @@ async fn apply_boot_config(state: &AppState, config: &AgentBootConfigResponse) -
     if let Some(desired) = &mut discovery {
         desired.complete &= config.clients_complete && config.profiles_complete;
     }
-    crate::pxe_discovery::persist_async(
-        state,
-        discovery,
-        settings.bootloader_filename.clone(),
-    )
-    .await?;
+    crate::pxe_discovery::persist_async(state, discovery, settings.bootloader_filename.clone())
+        .await?;
     state.update_runtime_settings(RuntimeSettings {
         public_base_url: settings.public_base_url,
         bootloader_filename: settings.bootloader_filename,
