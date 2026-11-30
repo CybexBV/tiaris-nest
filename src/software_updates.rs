@@ -980,6 +980,7 @@ async fn verify_provenance(channel: &str, commit: &str) -> Result<()> {
 /// descends from base, `identical`, `behind` or `diverged`.
 async fn github_compare(base: &str, head: &str) -> Result<String> {
     let client = reqwest::Client::builder()
+        .no_gzip()
         .https_only(true)
         .timeout(CHANNEL_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())

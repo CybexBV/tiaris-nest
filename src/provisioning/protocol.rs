@@ -614,6 +614,7 @@ pub(crate) struct ProvisioningClient {
 impl ProvisioningClient {
     pub(crate) fn new(origin: &str, session_id: Uuid) -> Result<Self> {
         let http = reqwest::Client::builder()
+            .no_gzip()
             .redirect(Policy::none())
             .timeout(Duration::from_secs(30))
             .https_only(true)

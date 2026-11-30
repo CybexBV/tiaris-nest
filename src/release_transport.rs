@@ -58,6 +58,7 @@ impl Resolve for PolicyDnsResolver {
 fn pooled_client(allow_private_urls: bool) -> Result<Client> {
     let build = || -> Result<Client> {
         let mut builder = Client::builder()
+            .no_gzip()
             .read_timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())

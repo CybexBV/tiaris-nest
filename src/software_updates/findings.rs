@@ -1445,6 +1445,7 @@ async fn package_delivery(
         .await
         .map_err(|error| unavailable(format!("{error:#}")))?;
     let client = reqwest::Client::builder()
+        .no_gzip()
         .timeout(NARINFO_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

@@ -1099,6 +1099,7 @@ pub async fn refresh_boot_config(state: &AppState) -> bool {
         return false;
     }
     let asked = Instant::now();
+    let deadline = asked + BOOT_CONFIG_REFRESH_WAIT;
     let Ok(mut newest) =
         tokio::time::timeout(BOOT_CONFIG_REFRESH_WAIT, BOOT_CONFIG_SYNC.lock()).await
     else {
@@ -1108,6 +1109,10 @@ pub async fn refresh_boot_config(state: &AppState) -> bool {
     if newest.is_some_and(|started| started >= asked) {
         return true;
     }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
     let Ok(managed) = load_managed_identity_from_config(&state.config) else {
         return false;
     };
@@ -1115,12 +1120,7 @@ pub async fn refresh_boot_config(state: &AppState) -> bool {
         return false;
     }
     let started = Instant::now();
-    let config = match tokio::time::timeout(
-        BOOT_CONFIG_REFRESH_WAIT,
-        fetch_boot_config(state, &managed),
-    )
-    .await
-    {
+    let config = match tokio::time::timeout(remaining, fetch_boot_config(state, &managed)).await {
         Ok(Ok(config)) => config,
         Ok(Err(error)) => {
             debug!(error = %safe_error(&error), "could not refresh the boot configuration for a network boot");
@@ -3133,6 +3133,7 @@ async fn ensure_managed_build_wallpaper(
     );
     let mut response = signed_request(state, managed, Method::GET, &path_and_query, Vec::new())
         .await?
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await
         .context("download managed Blueprint wallpaper request failed")?;

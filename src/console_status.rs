@@ -589,9 +589,11 @@ async fn observe_units() -> Option<UnitStates> {
     parse_unit_states(&String::from_utf8_lossy(&output.stdout), &queried)
 }
 
-/// Same readiness as `/healthz?tiaris_fresh=1`, which the console used.
+/// Cached appliance readiness (shared single-flight with `/healthz/pxe`).
+/// Generation health gates still call `readiness::probe_fresh` directly via
+/// `/healthz?tiaris_fresh=1`.
 async fn observe_health(state: &AppState) -> bool {
-    let readiness = tokio::time::timeout(HEALTH_TIMEOUT, crate::readiness::probe_fresh(state))
+    let readiness = tokio::time::timeout(HEALTH_TIMEOUT, crate::readiness::probe(state))
         .await
         .map(|readiness| readiness.ready)
         .unwrap_or(false);
@@ -722,31 +724,46 @@ pub fn parse_boot_time(proc_stat: &str) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(seconds, 0).single()
 }
 
+fn cached_system_label() -> Option<String> {
+    static SYSTEM_LABEL: OnceLock<Option<String>> = OnceLock::new();
+    SYSTEM_LABEL
+        .get_or_init(|| {
+            crate::provisioning::read_bounded_nofollow(
+                Path::new(SYSTEM_IDENTITY_PATH),
+                64 * 1024,
+                "system identity",
+            )
+            .ok()
+            .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+            .as_ref()
+            .and_then(system_label)
+        })
+        .clone()
+}
+
+fn cached_boot_time() -> Option<DateTime<Utc>> {
+    static BOOT_TIME: OnceLock<Option<DateTime<Utc>>> = OnceLock::new();
+    *BOOT_TIME.get_or_init(|| {
+        fs::read_to_string("/proc/stat")
+            .ok()
+            .as_deref()
+            .and_then(parse_boot_time)
+    })
+}
+
 fn observe_identity(state: &AppState) -> Identity {
     let (name, organization, interface) = read_sealed_plan()
         .as_ref()
         .map(plan_identity)
         .unwrap_or_default();
-    let system = crate::provisioning::read_bounded_nofollow(
-        Path::new(SYSTEM_IDENTITY_PATH),
-        64 * 1024,
-        "system identity",
-    )
-    .ok()
-    .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-    .as_ref()
-    .and_then(system_label);
     Identity {
         name,
         organization,
         tiaris_host: url_host(&state.config.manage.api_url),
         address: runtime_ipv4(&state.runtime_settings().public_base_url),
         interface,
-        system,
-        booted_at: fs::read_to_string("/proc/stat")
-            .ok()
-            .as_deref()
-            .and_then(parse_boot_time),
+        system: cached_system_label(),
+        booted_at: cached_boot_time(),
     }
 }
 
@@ -829,8 +846,11 @@ pub fn spawn(state: AppState) {
                 retired: current_retirement(),
             };
             let status = tracker.evaluate(&observation);
-            if let Err(error) = write_status(path, &status) {
-                warn!(error = %error, "could not publish Nest console status");
+            let write_path = path.to_path_buf();
+            match tokio::task::spawn_blocking(move || write_status(&write_path, &status)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(error = %error, "could not publish Nest console status"),
+                Err(error) => warn!(error = %error, "could not join Nest console status write"),
             }
             let _ = tokio::time::timeout(REFRESH_INTERVAL, change_signal().notified()).await;
         }

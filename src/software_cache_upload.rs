@@ -721,6 +721,7 @@ async fn upload_pass(data_dir: &Path, uploader: &Uploader, now: DateTime<Utc>) -
     }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
         .connect_timeout(CONNECT_TIMEOUT)
         .https_only(!uploader.allow_loopback_http)
         .build()
@@ -990,7 +991,10 @@ impl Session<'_> {
             tokio::fs::File::from_std(file).take(size),
             self.uploader.bytes_per_second,
         );
-        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(reader));
+        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::with_capacity(
+            reader,
+            64 * 1024,
+        ));
         let response = self
             .client
             .put(url)
