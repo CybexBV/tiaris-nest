@@ -1,6 +1,7 @@
 pub mod closure;
 pub mod members;
 pub mod nixos;
+pub mod origin_transition;
 pub mod release_v3;
 pub mod schedule;
 // NixOS appliance state, update admission helpers and health projection.
