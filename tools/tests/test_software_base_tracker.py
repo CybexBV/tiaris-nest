@@ -188,9 +188,12 @@ class SoftwareBaseTrackerTests(unittest.TestCase):
     def test_derivation_outputs_accepts_full_paths_and_store_names(self) -> None:
         old_style = {"/nix/store/aaa-x.drv": {"outputs": {"out": {"path": "/nix/store/aaa-x"}}}}
         new_style = {"bbb-y.drv": {"outputs": {"out": {"path": "bbb-y"}, "doc": {"path": "bbb-y-doc"}}}}
+        # What Nix 2.34 and 2.35 print.
+        wrapped = {"version": 4, "derivations": new_style}
         for shown, expected in (
             (old_style, {"/nix/store/aaa-x.drv": {"/nix/store/aaa-x"}}),
             (new_style, {"/nix/store/bbb-y.drv": {"/nix/store/bbb-y", "/nix/store/bbb-y-doc"}}),
+            (wrapped, {"/nix/store/bbb-y.drv": {"/nix/store/bbb-y", "/nix/store/bbb-y-doc"}}),
         ):
             with mock.patch.object(self.tool, "run", return_value=json.dumps(shown)):
                 self.assertEqual(self.tool.derivation_outputs(["unused"]), expected)
