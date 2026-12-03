@@ -1150,11 +1150,16 @@ fn live_history_admissible(live: &[Value], expected: &[Value]) -> Result<()> {
 
 pub async fn report(state: &crate::AppState) -> Result<super::ApplianceReport> {
     let actual = fs::canonicalize("/run/current-system")?;
-    let actual_generation = booted_generation(&actual)?;
+    let booted = booted_generations(&actual)?;
+    let is_booted = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|value| booted.iter().any(|generation| generation == value))
+    };
     let mut installed = read_installed()?;
     if actual.to_str() != Some(installed.system_toplevel.as_str()) {
         let pending_path = Path::new("/var/lib/tiaris-nest/control/pending-system-generation.json");
-        let pending = if pending_path.exists() {
+        let (pending, generation) = if pending_path.exists() {
             let bytes = crate::provisioning::read_bounded_nofollow(
                 pending_path,
                 512 * 1024,
@@ -1164,10 +1169,11 @@ pub async fn report(state: &crate::AppState) -> Result<super::ApplianceReport> {
             ensure!(
                 pending["schema"] == "tiaris.nest.pending-system-generation.v3"
                     && pending["system_toplevel"].as_str() == actual.to_str()
-                    && pending["candidate_generation"] == actual_generation,
+                    && is_booted(&pending["candidate_generation"]),
                 "booted candidate differs from protected pending seal"
             );
-            pending
+            let generation = pending["candidate_generation"].clone();
+            (pending, generation)
         } else {
             // A manual boot of a retained good generation is reported truthfully
             // without reinterpreting an already committed update as rollback.
@@ -1185,11 +1191,11 @@ pub async fn report(state: &crate::AppState) -> Result<super::ApplianceReport> {
                 .as_array()
                 .and_then(|rows| {
                     rows.iter().find(|row| {
-                        row["system_generation"] == actual_generation
+                        is_booted(&row["system_generation"])
                             && row["system_toplevel"].as_str() == actual.to_str()
                     })
                 })
-                .cloned()
+                .map(|row| (row.clone(), row["system_generation"].clone()))
                 .ok_or_else(|| {
                     anyhow!("booted system is neither installed, pending, nor retained known-good")
                 })?
@@ -1203,11 +1209,14 @@ pub async fn report(state: &crate::AppState) -> Result<super::ApplianceReport> {
         );
         installed.system_toplevel = candidate.system_toplevel.clone();
         installed.system_closure_sha256 = candidate.system_closure.sha256.clone();
-        installed.system_generation = actual_generation.clone();
+        installed.system_generation = generation
+            .as_str()
+            .ok_or_else(|| anyhow!("booted generation is not a string"))?
+            .to_string();
         installed.release = candidate;
     }
     ensure!(
-        installed.system_generation == actual_generation,
+        booted.contains(&installed.system_generation),
         "booted system generation differs from protected receipt"
     );
     let release = &installed.release;
@@ -1343,7 +1352,12 @@ pub fn record_manage_contact(device_id: &str, fingerprint: &str, origin: &str) -
     )
 }
 
-fn booted_generation(actual: &Path) -> Result<String> {
+/// The generations the booted entry can be. NixOS up to 26.05 names an
+/// entry `nixos-generation-N.conf`; NixOS 26.11 after the SHA-256 of its
+/// contents, which this service cannot read (the ESP is root's only). Then
+/// every profile generation that links to the booted system is one, and the
+/// root-written receipts say which (`report`).
+fn booted_generations(actual: &Path) -> Result<Vec<String>> {
     let body = fs::read(
         "/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f",
     )?;
@@ -1357,16 +1371,70 @@ fn booted_generation(actual: &Path) -> Result<String> {
         .take_while(|v| *v != 0)
         .collect();
     let entry = String::from_utf16(&utf16)?;
-    let value = entry
+    let profiles = Path::new("/nix/var/nix/profiles");
+    if let Some(value) = entry_generation(&entry)? {
+        ensure!(
+            fs::canonicalize(profiles.join(format!("system-{value}-link")))? == actual,
+            "selected loader generation differs from booted toplevel"
+        );
+        return Ok(vec![value]);
+    }
+    let found = profile_generations(profiles, actual)?;
+    ensure!(
+        !found.is_empty(),
+        "no system profile generation starts the booted toplevel"
+    );
+    Ok(found)
+}
+
+/// The generation an appliance loader entry names, None for the names that
+/// do not say it (NixOS 26.11's, and the copy of the source's entry that an
+/// update keeps while the installer runs).
+fn entry_generation(entry: &str) -> Result<Option<String>> {
+    if let Some(value) = entry
         .strip_prefix("nixos-generation-")
         .and_then(|s| s.strip_suffix(".conf"))
-        .ok_or_else(|| anyhow!("selected loader entry is not an installed generation"))?;
-    generation(value)?;
+    {
+        generation(value)?;
+        return Ok(Some(value.to_string()));
+    }
+    let hashed = entry
+        .strip_prefix("nixos-")
+        .and_then(|s| s.strip_suffix(".conf"))
+        .is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
     ensure!(
-        fs::canonicalize(format!("/nix/var/nix/profiles/system-{value}-link"))? == actual,
-        "selected loader generation differs from booted toplevel"
+        hashed || entry == "tiaris-nest-source.conf",
+        "selected loader entry is not an installed generation"
     );
-    Ok(value.to_string())
+    Ok(None)
+}
+
+/// The system profile generations whose link resolves to `actual`, oldest
+/// first.
+fn profile_generations(profiles: &Path, actual: &Path) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for item in fs::read_dir(profiles)? {
+        let name = item?.file_name();
+        let Some(value) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("system-"))
+            .and_then(|rest| rest.strip_suffix("-link"))
+        else {
+            continue;
+        };
+        if let Ok(number) = generation(value) {
+            if fs::canonicalize(profiles.join(&name)).is_ok_and(|target| target == actual) {
+                found.push((number, value.to_string()));
+            }
+        }
+    }
+    found.sort();
+    Ok(found.into_iter().map(|(_, value)| value).collect())
 }
 
 fn snapshot_database(private: &Path) -> Result<PathBuf> {
@@ -1717,6 +1785,51 @@ mod tests {
             let error = live_history_admissible(&live, &installed).unwrap_err();
             assert!(error.to_string().contains("rollback_database_incompatible"));
         }
+    }
+
+    #[test]
+    fn booted_entry_names_of_both_nixos_installers() {
+        assert_eq!(
+            entry_generation("nixos-generation-12.conf")
+                .unwrap()
+                .as_deref(),
+            Some("12")
+        );
+        let hashed = format!("nixos-{}.conf", "0a".repeat(32));
+        assert_eq!(entry_generation(&hashed).unwrap(), None);
+        assert_eq!(entry_generation("tiaris-nest-source.conf").unwrap(), None);
+        for refused in [
+            "nixos-generation-012.conf",
+            "auto-efi-shell",
+            "nixos-ABCD.conf",
+            &format!("nixos-{}.conf", "0A".repeat(32)),
+        ] {
+            assert!(entry_generation(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn content_named_entries_are_known_by_the_generations_that_link_the_system() {
+        let root = std::env::temp_dir().join(format!("tiaris-profiles-{}", Uuid::new_v4()));
+        let (store, profiles) = (root.join("store"), root.join("profiles"));
+        for system in ["booted", "other"] {
+            fs::create_dir_all(store.join(system)).unwrap();
+        }
+        fs::create_dir_all(&profiles).unwrap();
+        for (number, system) in [(9, "booted"), (10, "other"), (12, "booted")] {
+            std::os::unix::fs::symlink(
+                store.join(system),
+                profiles.join(format!("system-{number}-link")),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink("system-12-link", profiles.join("system")).unwrap();
+        let booted = fs::canonicalize(store.join("booted")).unwrap();
+        assert_eq!(
+            profile_generations(&profiles, &booted).unwrap(),
+            ["9", "12"]
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
