@@ -44,7 +44,6 @@ in {
     "hv_vmbus" "hv_storvsc" "vmw_pvscsi" "xen-blkfront"
     "mmc_block" "sdhci" "sdhci-pci" "sdhci-acpi"
   ];
-  boot.initrd.systemd.enable = true;
   boot.kernel.sysctl."vm.overcommit_memory" = "1";
   environment.variables.GC_INITIAL_HEAP_SIZE = "1M";
   environment.etc."systemd/pstore.conf".text = ''
