@@ -78,7 +78,10 @@ in {
     systemd.network.enable = true;
     services.resolved.enable = true;
     services.timesyncd.enable = true;
-    services.journald.extraConfig = "SystemMaxUse=256M\nRuntimeMaxUse=64M\nMaxRetentionSec=14day";
+    # A drop-in, not services.journald: NixOS 26.11 replaced its extraConfig
+    # with settings.Journal, which 26.05 lacks.
+    environment.etc."systemd/journald.conf.d/50-tiaris-nest.conf".text = "[Journal]\nSystemMaxUse=256M\nRuntimeMaxUse=64M\nMaxRetentionSec=14day\n";
+    systemd.services.systemd-journald.restartTriggers = [ config.environment.etc."systemd/journald.conf.d/50-tiaris-nest.conf".source ];
     systemd.settings.Manager = { RuntimeWatchdogSec = "120s"; RebootWatchdogSec = "10min"; };
     nix.settings = {
       sandbox = true;

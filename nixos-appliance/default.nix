@@ -32,7 +32,9 @@ let
     # The journey keeps each machine's serial log as evidence: the ISO and the
     # installed Nest write their journal there (nobody can sign in to look).
     boot.kernelParams = [ "console=ttyS0,115200" "console=tty0" ];
-    services.journald.extraConfig = ''
+    # A drop-in: services.journald.extraConfig is gone in NixOS 26.11.
+    environment.etc."systemd/journald.conf.d/60-tiaris-journey.conf".text = ''
+      [Journal]
       ForwardToConsole=yes
       TTYPath=/dev/ttyS0
       MaxLevelConsole=info
