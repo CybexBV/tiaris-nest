@@ -15,6 +15,10 @@ state is reported for information and is not an admission check.
 
 Use `release/nixpkgs.nix` through `builtins.fetchTarball`; no flake or separate
 appliance pin. The appliance and workstation runtime move their pin together.
+To check the next NixOS release before the pin moves, pass `default.nix` the
+argument `nixpkgsCheckRevision` (a full nixpkgs commit): the system, ISO and VM
+tests then evaluate and build at that commit. The pinned Tiaris source must name
+the same commit in `deploy/nixos/nest-nixpkgs-pin.nix`. Release builds never set it.
 The initial pin is NixOS 26.05, revision
 `74cc63f702f7d60a557e152a57b40fb1fd0f72ac`. Use that release's default LTS kernel,
 redistributable firmware and Intel/AMD microcode. Record actual kernel, firmware,
