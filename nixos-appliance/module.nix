@@ -18,7 +18,7 @@ let
   provisioningKeys = pkgs.writeText "nest-provisioning-public-keys" (lib.concatStringsSep "\n" a.provisioningPublicKeys + "\n");
   immutableMetadata = pkgs.writeText "nest-system-inputs.json" (builtins.toJSON {
     schema = "tiaris.nest.system-inputs.v3";
-    release_id = a.package.version; base_os = "nixos"; base_os_version = "26.05";
+    release_id = a.package.version; base_os = "nixos"; base_os_version = a.nixosRelease or lib.trivial.release;
     source_revision = a.sourceRevision; manage_source_revision = a.manageSourceRevision;
     nixpkgs_revision = a.nixpkgsRevision; manage_origin = a.manageOrigin;
     required_system_versions = { kernel = config.boot.kernelPackages.kernel.version; linux-firmware = pkgs.linux-firmware.version; nix = config.nix.package.version; tiaris-nest = a.package.version; systemd-boot = config.systemd.package.version; };
