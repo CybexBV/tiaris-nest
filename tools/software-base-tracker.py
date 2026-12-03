@@ -189,6 +189,10 @@ def derivation_outputs(drvs: list[str]) -> dict[str, set[str]]:
         ["nix", "--extra-experimental-features", "nix-command", "derivation", "show", *drvs],
         "reading derivation outputs",
     ))
+    # Nix 2.33 and later (2.34 at 26.05, 2.35 at 26.11) wrap the derivations
+    # as {"version": N, "derivations": {...}}; older Nix prints them bare.
+    if isinstance(shown.get("derivations"), dict):
+        shown = shown["derivations"]
     outputs: dict[str, set[str]] = {}
     for key, derivation in shown.items():
         drv = key if key.startswith("/") else f"/nix/store/{key}"

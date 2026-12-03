@@ -5,10 +5,19 @@
   # journey"): the public certificate of its test CA. The Nest then also trusts
   # the system store, which holds it. A release build has none.
 , journeyCaCertificate ? null
+  # Checks of the next NixOS release only: evaluate and build everything at
+  # this nixpkgs commit instead of release/nixpkgs.nix, without editing the
+  # pin. Release builds (build.py) never pass it.
+, nixpkgsCheckRevision ? null
 }:
 let
-  pin = import ../release/nixpkgs.nix;
-  nixpkgs = builtins.fetchTarball { inherit (pin) url sha256; };
+  pin = if nixpkgsCheckRevision == null then import ../release/nixpkgs.nix else
+    assert builtins.match "[0-9a-f]{40}" nixpkgsCheckRevision != null
+      || throw "nixpkgsCheckRevision must be a full nixpkgs commit";
+    { revision = nixpkgsCheckRevision;
+      url = "https://github.com/NixOS/nixpkgs/archive/${nixpkgsCheckRevision}.tar.gz";
+      release = lib.trivial.release; };
+  nixpkgs = builtins.fetchTarball (builtins.intersectAttrs { url = null; sha256 = null; } pin);
   pkgs = import nixpkgs { inherit system; };
   lib = pkgs.lib;
   # The NixOS release the pin declares (the Nest's channel and the release
@@ -30,7 +39,9 @@ let
     # The journey keeps each machine's serial log as evidence: the ISO and the
     # installed Nest write their journal there (nobody can sign in to look).
     boot.kernelParams = [ "console=ttyS0,115200" "console=tty0" ];
-    services.journald.extraConfig = ''
+    # A drop-in: services.journald.extraConfig is gone in NixOS 26.11.
+    environment.etc."systemd/journald.conf.d/60-tiaris-journey.conf".text = ''
+      [Journal]
       ForwardToConsole=yes
       TTYPath=/dev/ttyS0
       MaxLevelConsole=info
@@ -62,6 +73,7 @@ let
   };
   workstationCacheSeeds = import ./workstation-cache-seeds.nix {
     inherit nixpkgs pkgs manageRepo workstationAgent system;
+    nestPin = pin;
   };
   # The Canopy tty1 screens: `--nest-setup` on the setup ISO and
   # `--appliance` on the installed Nest. Both read bounded JSON projections

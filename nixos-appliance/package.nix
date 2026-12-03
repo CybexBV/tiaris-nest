@@ -25,6 +25,10 @@ in pkgs.rustPlatform.buildRustPackage {
   # 25 MiB tiaris-nest daemon binary.
   outputs = [ "out" "bootstrap" ];
   doCheck = false; # Locked Rust tests are a separate release gate.
+  # Keep the SQLite and zstd that Cargo.lock bundles. From NixOS 26.11 the
+  # cargo setup hook links them to the system libraries instead (and needs
+  # pkg-config); 26.05 ignores this switch.
+  dontCargoUseSystemLibs = true;
   postInstall = ''
     mkdir -p "$bootstrap/bin"
     mv "$out/bin/tiaris-nest-bootstrap" "$bootstrap/bin/tiaris-nest-bootstrap"

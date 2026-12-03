@@ -8,13 +8,15 @@
 # Manage CI checked the closure Nest builds. Older Manage revisions (signed
 # predecessors) keep the selection below, which covers the supported GNOME
 # desktops only.
-{ nixpkgs, pkgs, manageRepo, workstationAgent, system ? "x86_64-linux" }:
+{ nixpkgs, pkgs, manageRepo, workstationAgent, system ? "x86_64-linux"
+  # default.nix passes the revision it builds at (its nixpkgsCheckRevision).
+, nestPin ? import ../release/nixpkgs.nix
+}:
 let
   lib = pkgs.lib;
   repo = builtins.toPath manageRepo;
   manageSeeds = repo + "/deploy/nixos/tiaris-workstation-cache-seeds.nix";
   managePin = import (repo + "/deploy/nixos/nest-nixpkgs-pin.nix");
-  nestPin = import ../release/nixpkgs.nix;
   evaluate = profile: (import (nixpkgs + "/nixos/lib/eval-config.nix") {
     inherit system;
     modules = [

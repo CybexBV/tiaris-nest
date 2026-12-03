@@ -78,7 +78,10 @@ in {
     systemd.network.enable = true;
     services.resolved.enable = true;
     services.timesyncd.enable = true;
-    services.journald.extraConfig = "SystemMaxUse=256M\nRuntimeMaxUse=64M\nMaxRetentionSec=14day";
+    # A drop-in, not services.journald: NixOS 26.11 replaced its extraConfig
+    # with settings.Journal, which 26.05 lacks.
+    environment.etc."systemd/journald.conf.d/50-tiaris-nest.conf".text = "[Journal]\nSystemMaxUse=256M\nRuntimeMaxUse=64M\nMaxRetentionSec=14day\n";
+    systemd.services.systemd-journald.restartTriggers = [ config.environment.etc."systemd/journald.conf.d/50-tiaris-nest.conf".source ];
     systemd.settings.Manager = { RuntimeWatchdogSec = "120s"; RebootWatchdogSec = "10min"; };
     nix.settings = {
       sandbox = true;
@@ -209,6 +212,18 @@ in {
       before = [ "systemd-networkd.service" "network-pre.target" ];
       after = [ "local-fs.target" "systemd-tmpfiles-setup.service" ]; unitConfig.DefaultDependencies = false;
       unitConfig.RequiresMountsFor = [ "/var/lib/tiaris-nest/control" ];
+    };
+    # systemd 262 (NixOS 26.11) adds this socket; systemd-resolved connects to
+    # it at once and again on every reload. While network-render fails (no
+    # approved plan yet), each connection starts networkd, which fails on
+    # render: render reaches its start limit within a second and networkd
+    # stays down after the plan arrives. Listen only once render succeeded
+    # (networkd's Sockets= still pulls it in when networkd starts). A drop-in:
+    # 26.05 has no such socket and ignores it.
+    systemd.sockets.systemd-networkd-resolve-hook = {
+      overrideStrategy = "asDropin";
+      requires = [ "tiaris-nest-network-render.service" ];
+      after = [ "tiaris-nest-network-render.service" ];
     };
     # The start-up checks, at every start (the name is historical). They read
     # only the Nest's own disk and never wait for the network or for Tiaris:
