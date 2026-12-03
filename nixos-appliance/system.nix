@@ -41,7 +41,6 @@
     "iTCO_wdt" "lpc_ich" "i2c-i801" "sp5100_tco"
   ];
   boot.initrd.kernelModules = [ "i6300esb" ];
-  boot.initrd.systemd.enable = true;
   boot.initrd.systemd.emergencyAccess = false;
   boot.initrd.systemd.settings.Manager = { RuntimeWatchdogSec = "120s"; RebootWatchdogSec = "10min"; };
   boot.initrd.systemd.targets.initrd.unitConfig = { JobTimeoutSec = "180s"; JobTimeoutAction = "reboot-force"; };

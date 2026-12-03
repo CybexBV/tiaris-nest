@@ -2795,7 +2795,7 @@ fn nest_nixos_configuration(build_input: &ValidatedBlueprintBuildInput) -> Strin
     ./blueprint.nix
   ];
 
-  system.stateVersion = lib.mkDefault lib.trivial.release;
+  system.stateVersion = lib.mkDefault "26.05";
   networking.hostName = lib.mkDefault "tiaris-nest-build";
   networking.useDHCP = lib.mkDefault true;
 
@@ -2807,7 +2807,6 @@ fn nest_nixos_configuration(build_input: &ValidatedBlueprintBuildInput) -> Strin
   boot.loader.grub.enable = lib.mkDefault false;
   boot.loader.systemd-boot.enable = lib.mkDefault false;
   boot.initrd.enable = lib.mkForce false;
-  boot.initrd.systemd.enable = lib.mkDefault false;
   boot.initrd.includeDefaultModules = false;
   boot.initrd.availableKernelModules = lib.mkForce [];
   boot.initrd.kernelModules = lib.mkForce [];
@@ -4468,6 +4467,8 @@ esac
         );
         assert!(configuration.contains("boot.initrd.enable = lib.mkForce false;"));
         assert!(configuration.contains("boot.initrd.includeDefaultModules = false;"));
+        // NixOS 26.11 removed the scripted initrd: defining its switch fails.
+        assert!(!configuration.contains("boot.initrd.systemd"));
         assert!(configuration.contains("boot.initrd.availableKernelModules = lib.mkForce [];"));
         assert!(configuration.contains("boot.kernelModules = lib.mkForce [];"));
         assert!(configuration.contains("security.lockKernelModules = lib.mkForce false;"));
