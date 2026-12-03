@@ -1,21 +1,22 @@
 # The appliance update across NixOS 26.11's systemd-boot entry names, with the
 # real installers, bootctl, EFI variables and systemd-boot.
 #
-# The VM runs the release pin (26.05). Its update candidates are 26.05
-# systems too, but `cross` and `next` install their boot loader with NixOS
-# 26.11's installer (nixpkgs ddb397f): it names every entry after the SHA-256
-# of its contents and renames all entries it keeps, as the first 26.11 Nest
-# release's switch does. `back` is a 26.05 installer again (the next update
-# after a rollback over the crossing). boot-entry-harness.py runs the real
-# update code (activate, commit, recover_boot); the script restarts the VM
-# where the code asks for a restart, or cuts the power.
+# The VM runs NixOS 26.05 (nixpkgs 74cc63f, the pin before the move). Its
+# update candidates are 26.05 systems too, but `cross` and `next` install
+# their boot loader with NixOS 26.11's installer (`nixpkgsNext`, the release
+# pin ddb397f): it names every entry after the SHA-256 of its contents and
+# renames all entries it keeps, as the first 26.11 Nest release's switch does.
+# `back` is a 26.05 installer again (the next update after a rollback over the
+# crossing). boot-entry-harness.py runs the real update code (activate,
+# commit, recover_boot); the script restarts the VM where the code asks for a
+# restart, or cuts the power.
 #
 #   nix-build nixos-appliance/tests/boot-entry-names-vm.nix -A driver
-{ nixpkgs ? builtins.fetchTarball { inherit (import ../../release/nixpkgs.nix) url sha256; }
-, nixpkgsNext ? builtins.fetchTarball {
-    url = "https://github.com/NixOS/nixpkgs/archive/ddb397fda8b255035d717e1d2b9170f57a8edfc7.tar.gz";
-    sha256 = "sha256-G8xrdE/SekvMGFcFUBT6yRhWtfuewfq9tCb70HiSy3k=";
+{ nixpkgs ? builtins.fetchTarball {
+    url = "https://github.com/NixOS/nixpkgs/archive/74cc63f702f7d60a557e152a57b40fb1fd0f72ac.tar.gz";
+    sha256 = "102brk31m46v3p5n630zdl230ni0hjxrigc6n601k10rds8dqyfi";
   }
+, nixpkgsNext ? builtins.fetchTarball { inherit (import ../../release/nixpkgs.nix) url sha256; }
 }:
 let
   loader = {

@@ -3,7 +3,8 @@
   assistTurn = import ./assist-turn-vm.nix { inherit nixpkgs; };
   console = import ./console-vm.nix { inherit nixpkgs; inherit (common) installerKiosk; };
   blueprintCachePolicy = import ./blueprint-cache-policy.nix { inherit nixpkgs pkgs; };
-  bootEntryNames = import ./boot-entry-names-vm.nix { inherit nixpkgs; };
+  # The VM stays on NixOS 26.05; `nixpkgs` (the pin) installs the crossing.
+  bootEntryNames = import ./boot-entry-names-vm.nix { nixpkgsNext = nixpkgs; };
   daemonPath = import ./daemon-path-vm.nix { inherit nixpkgs; };
   sshPolicy = import ./ssh-policy-vm.nix { inherit nixpkgs common; };
   firstBoot = import ./first-boot-vm.nix { inherit nixpkgs common; };
