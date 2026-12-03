@@ -1,0 +1,16 @@
+# The oldest Nest release (stable X.Y.Z) whose update code may install the
+# releases built from this checkout. Empty: every Nest may update directly.
+#
+# `tools/nest-release.py manifest` signs it into the release descriptor
+# (`minimum_source_release`) and embeds the stepping stone, the newest
+# published release that is this release or later, taken from the newest
+# published release (`--previous-manifest`). Manage offers a Nest that runs an
+# older release the stepping stone first; the Nest refuses the update itself
+# too. Development releases count by their number (0.2.205-dev.1 is 0.2.205).
+# Keep it while any Nest may still run an older release; raise it only for a
+# release that needs newer update code again. Details: RELEASES.md,
+# "Minimum source release".
+#
+# NixOS 26.11 (R2 and later): the first release that finds boot entries by
+# what they start (commit fabe5ce) and has this setting's code. Set it when
+# the first 26.11 release is cut.

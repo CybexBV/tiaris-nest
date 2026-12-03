@@ -156,6 +156,9 @@ async fn store(update: super::ManagedApplianceUpdate<NixosRelease>) -> Result<()
     }
     let current = read_installed()?;
     newer(&update.release, &current.release)?;
+    // Before anything is downloaded: a release that needs newer update code
+    // than this Nest runs is refused (Manage offers the stepping stone first).
+    update.release.require_source(&current.release.release_id)?;
     let prior = super::read_optional_bounded_json::<StoredUpdate>(
         Path::new(super::UPDATE_REQUEST_PATH),
         256 * 1024,
@@ -1638,6 +1641,7 @@ mod tests {
             minimum_state_schema: 3,
             rollback_compatible: true,
             release_notes: "https://github.com/CybexHQ/james/releases/tag/v0.2.30".into(),
+            minimum_source_release: None,
             signature: String::new(),
         }
     }

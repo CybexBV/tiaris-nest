@@ -185,6 +185,26 @@ new release as well. A different revision, nixpkgs pin or packaged source at the
 published version is refused with the changed input named: advance
 `deploy/nixos/workstation-netboot-version`, or pin the published runtime's inputs.
 
+### Minimum source release
+
+A Nest update runs the update code of the release the Nest runs, not the new
+one's. When a release needs newer update code (NixOS 26.11 renames every boot
+entry: only releases with tiaris-nest fabe5ce survive that), name the first
+release that has it in `release/minimum-source-release`: one stable `X.Y.Z`,
+nothing else. `tools/nest-release.py manifest` then signs it into the descriptor
+as `minimum_source_release` and embeds the stepping stone: the newest published
+release (`--previous-manifest`, which `release.yml` and Tiaris's development
+signer pass), or, while that release carries the same requirement, the stepping
+stone it names. Without a published release of `X.Y.Z` or later the manifest is
+refused. Manage offers a Nest older than `X.Y.Z` the stepping stone first, so a
+Nest that was offline for weeks goes old, stepping stone, new by itself, and the
+Nest refuses such a release itself as well. The release in the setting must
+already read the field (this change, 2026-12): older Nests cannot read a
+descriptor that has it. Development releases count by their number, so give
+development's first such release the same `X.Y.Z` (`0.2.205-dev.1` meets
+`0.2.205`). Keep the setting for every later release while a Nest may still run
+an older one: the stepping stone's files stay on its GitHub release.
+
 ### Repository names
 
 `CybexHQ/james` was renamed `CybexHQ/tiaris-nest`, and `CybexHQ/development`

@@ -499,6 +499,12 @@ jobs:
             --private-key "$key_path" \
             --output "dist/tiaris-nest-appliance-closure-$version-x86_64-linux.tar.zst" \
             --metadata-output "$RUNNER_TEMP/tiaris-nest-appliance-closure-metadata.json"
+          # The stepping stone of a release with a minimum source release
+          # (release/minimum-source-release) comes from the newest published one.
+          previous_manifest_args=()
+          if [ -s "$RUNNER_TEMP/tiaris-nest-predecessor/tiaris-nest-release.json" ]; then
+            previous_manifest_args=(--previous-manifest "$RUNNER_TEMP/tiaris-nest-predecessor/tiaris-nest-release.json")
+          fi
           python3 tools/nest-release.py manifest \
             --artifact dist/tiaris-nest-x86_64-linux \
             --artifact-url "$artifact_base/tiaris-nest-x86_64-linux" \
@@ -521,6 +527,7 @@ jobs:
             --workstation-netboot-nixpkgs-revision "${{ steps.workstation-source.outputs.nixpkgs_revision }}" \
             --workstation-netboot-manage-source-sha256 "$(jq -er '.manage_source.sha256' "$RUNNER_TEMP/tiaris-nest-appliance-closure-metadata.json")" \
             --workstation-netboot-manage-source-size-bytes "$(jq -er '.manage_source.size_bytes' "$RUNNER_TEMP/tiaris-nest-appliance-closure-metadata.json")" \
+            "${previous_manifest_args[@]}" \
             --published-at "$published_at"
           python3 tools/nest-release.py compatibility \
             --manifest dist/tiaris-nest-release.json \
