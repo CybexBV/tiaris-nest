@@ -43,6 +43,35 @@ MAX_FEED_BYTES = 1024 * 1024
 MAX_ADVISORIES = 500
 BASE_ID = re.compile(r"^[a-z0-9][a-z0-9.-]{2,63}$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
+NIXPKGS_PIN = Path(__file__).resolve().parent.parent / "release" / "nixpkgs.nix"
+_PIN_LINE = re.compile(
+    r'revision = "(?P<revision>[0-9a-f]{40})";.*?release = "(?P<release>[0-9]{2}\.(?:05|11))";'
+    r'.*?lastModified = (?P<last_modified>[0-9]+);', re.S)
+
+
+def release_pins(path: Path = NIXPKGS_PIN) -> list[dict[str, Any]]:
+    """The pins `release/nixpkgs.nix` declares: this release's first, then
+    those of an earlier release Nest still builds during a move. Each has
+    `revision`, `release`, `channel`, `last_modified` and `builtin_base_id`,
+    the id Manage gives the pin's built-in base (`nixos-<release>-<commit
+    date>`, as migration 0264 did for 26.05)."""
+    text = path.read_text(encoding="utf-8")
+    head, _, previous = text.partition("previous = [")
+    blocks = [head] + [line for line in previous.splitlines() if line.strip().startswith("{ ")]
+    pins = []
+    for block in blocks:
+        found = _PIN_LINE.search(block)
+        if not found:
+            fail("release/nixpkgs.nix pins need revision, release and lastModified")
+        modified = dt.datetime.fromtimestamp(int(found["last_modified"]), dt.timezone.utc)
+        pins.append({
+            "revision": found["revision"],
+            "release": found["release"],
+            "channel": f"nixos-{found['release']}",
+            "last_modified": modified,
+            "builtin_base_id": f"nixos-{found['release']}-{modified:%Y-%m-%d}",
+        })
+    return pins
 CVE = re.compile(r"^(CVE|GHSA)-[0-9A-Za-z-]{4,40}$")
 SEVERITY_RANK = {"none": 0, "low": 1, "moderate": 2, "important": 3, "critical": 4}
 # Friendly names for packages people recognise; others use the package name.
@@ -322,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     drafting.add_argument("--commit", required=True)
     drafting.add_argument("--base-id", required=True)
     drafting.add_argument("--title", required=True)
-    drafting.add_argument("--nixos-release", default="26.05")
+    drafting.add_argument("--nixos-release", default=release_pins()[0]["release"])
     drafting.add_argument("--captured-at", required=True)
     drafting.add_argument("--approved-at")
     drafting.add_argument("--support-ends-at", required=True)

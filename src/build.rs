@@ -39,16 +39,6 @@ mod timings;
 
 pub(crate) use scan_rebuild::{RebuiltClosure, rebuild_for_scan};
 
-/// The nixpkgs commit of this Nest release: the pin its Blueprint targets
-/// build at, and what the software-update check compares a channel commit
-/// with.
-pub(crate) const BUILTIN_NIXPKGS_COMMIT: &str = "74cc63f702f7d60a557e152a57b40fb1fd0f72ac";
-/// The NixOS release of the built-in commit. Detected commits never cross it.
-pub(crate) const BUILTIN_NIXOS_RELEASE: &str = "26.05";
-/// `lastModified` of the built-in commit (2026-07-08). A detected commit must
-/// be newer.
-pub(crate) const BUILTIN_LAST_MODIFIED: i64 = 1_783_549_019;
-
 /// Wakes the idle build workers: a sync brought a queued job.
 static NEW_WORK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -1940,10 +1930,12 @@ struct AdmittedTarget<'a> {
     nixpkgs_commit: Option<String>,
 }
 
-/// A Blueprint job is admitted at the target's release pin or at the ready
-/// detected commit `detected` (looked up from the job's own commit). A job
-/// without a Blueprint builds the target's own flake: it is admitted at that
-/// flake's nixpkgs pin, and a `nixpkgs_commit` it names must be that pin.
+/// A Blueprint job is admitted at the target's release pins
+/// (`config::target_builds_release_commit`: during a move to a new NixOS
+/// release also the earlier release's pin) or at the ready detected commit
+/// `detected` (looked up from the job's own commit). A job without a
+/// Blueprint builds the target's own flake: it is admitted at that flake's
+/// nixpkgs pin, and a `nixpkgs_commit` it names must be that pin.
 fn admit_build_target<'a>(
     config: &'a AppConfig,
     spec: &ValidatedBuildSpec,
@@ -1964,9 +1956,11 @@ fn admit_build_target<'a>(
     let target_pin = pinned_nixpkgs_revision(&target.flake).ok();
     let commit = spec.nixpkgs_commit.as_deref();
     let nixpkgs_commit = if spec.build_input.is_some() {
-        let configured_revision = pinned_nixpkgs_revision(&target.flake)
+        pinned_nixpkgs_revision(&target.flake)
             .context("validate configured Blueprint nixpkgs pin")?;
-        if commit == Some(configured_revision) || (detected.is_some() && commit == detected) {
+        if commit.is_some_and(|commit| crate::config::target_builds_release_commit(target, commit))
+            || (detected.is_some() && commit == detected)
+        {
             commit.map(str::to_string)
         } else {
             bail!(

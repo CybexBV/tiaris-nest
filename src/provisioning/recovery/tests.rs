@@ -22,7 +22,7 @@ fn fixture() -> (Value, protocol::VerifiedEnvelope, NestProvisioningInventory) {
     .unwrap();
     plan["schema"] = protocol::INSTALL_PLAN_SCHEMA_V3.into();
     plan["base_os"] = "nixos".into();
-    plan["base_os_version"] = "26.05".into();
+    plan["base_os_version"] = crate::release_pin::RELEASE_PIN.release.into();
     plan["package_delivery"] = "system-closure-v1".into();
     plan["appliance_release"] = release["appliance_release"].clone();
     plan["package_transport_url"] = release["appliance_release"]["system_closure"]["url"].clone();

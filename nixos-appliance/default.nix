@@ -19,6 +19,12 @@ let
   nixpkgs = builtins.fetchTarball (builtins.intersectAttrs { url = null; sha256 = null; } pin);
   pkgs = import nixpkgs { inherit system; };
   lib = pkgs.lib;
+  # The NixOS release the pin declares (the Nest's channel and the release
+  # it reports) must be the one its nixpkgs is.
+  nixosRelease =
+    assert lib.assertMsg (lib.trivial.release == pin.release)
+      "release/nixpkgs.nix says release ${pin.release}, its nixpkgs is ${lib.trivial.release}";
+    pin.release;
   publicKeys = if builtins.isString provisioningPublicKeys then builtins.fromJSON provisioningPublicKeys else provisioningPublicKeys;
   archiveInput = builtins.path { path = manageSourceArchive; name = "tiaris-manage-${manageSourceRevision}.tar"; };
   journeyCa = if journeyCaCertificate == null then null else
@@ -98,13 +104,14 @@ let
     sourceArchiveFile = archiveInput;
     provisioningPublicKeys = publicKeys;
     nixpkgsRevision = pin.revision;
+    inherit nixosRelease;
     nixpkgsPath = nixpkgs;
     # Presentation-only GRUB theme directory (theme.txt, images, .pf2 fonts).
     grubTheme = import (builtins.toPath manageRepo + "/deploy/nixos/tiaris-grub-theme.nix") {
       inherit pkgs;
       repoRoot = builtins.toPath manageRepo;
       variant = "nest-installer";
-      footerLeft = "NIXOS 26.05 · UEFI";
+      footerLeft = "NIXOS ${nixosRelease} · UEFI";
     };
   };
   installed = import (nixpkgs + "/nixos/lib/eval-config.nix") {
@@ -121,7 +128,7 @@ let
     schema = "tiaris.nest.appliance-closure-build.v1";
     release_id = package.version;
     base_os = "nixos";
-    base_os_version = "26.05";
+    base_os_version = nixosRelease;
     source_revision = sourceRevision;
     manage_source_revision = manageSourceRevision;
     nixpkgs_revision = pin.revision;

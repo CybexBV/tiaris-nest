@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   track:
-    name: Check nixos-26.05 for a new software base
+    name: Check the release's NixOS channel for a new software base
     runs-on: [self-hosted, linux, x64, cybex-james-lab]
     timeout-minutes: 60
     permissions:

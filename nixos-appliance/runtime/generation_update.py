@@ -10,9 +10,9 @@ import shutil
 import subprocess
 import time
 
-from appliance_state import (CONTROL, STATUS, INBOX, STATE, PROFILE, UID, GID, canonical,
-    current, directory, emit_status, generation_for, load, maintenance_lock, read,
-    remove, run, save, set_default, sync_dir)
+from appliance_state import (CONTROL, STATUS, INBOX, STATE, PROFILE, UID, GID, SOURCE_COPY,
+    boot_entry, canonical, current, directory, drop_stale_entries, emit_status, firmware_entry,
+    generation_for, load, maintenance_lock, read, remove, run, save, set_default, sync_dir)
 
 PENDING = CONTROL / 'pending-system-generation.json'
 PREPARE = CONTROL / 'system-prepare-intent.json'
@@ -43,15 +43,12 @@ def file_digest(path):
     return digest.digest()
 
 
-def verify_boot_entry(entry, toplevel, boot=Path('/boot')):
-    if not re.fullmatch(r'nixos-generation-[1-9][0-9]*\.conf', entry):
-        raise ValueError('invalid boot entry identity')
-    fields = {}
-    for line in read(boot / 'loader/entries' / entry, maximum=64 * 1024).decode().splitlines():
-        if not line.strip() or line.lstrip().startswith('#'):
-            continue
-        name, value = line.split(maxsplit=1)
-        fields.setdefault(name, []).append(value.strip())
+def verify_boot_entry(generation, toplevel, entries=None):
+    """The id of the entry that starts this generation, once its kernel and
+    initrd on the ESP are exactly the signed system's."""
+    row = boot_entry(generation, toplevel, entries)
+    boot = row['path'].parents[2]
+    fields = row['fields']
     if (len(fields.get('linux', [])) != 1 or not 1 <= len(fields.get('initrd', [])) <= 4
             or len(fields.get('options', [])) != 1 or 'efi' in fields
             or ('init=' + toplevel + '/init') not in fields['options'][0].split()):
@@ -69,14 +66,7 @@ def verify_boot_entry(entry, toplevel, boot=Path('/boot')):
     initrds = [payload(value) for value in fields['initrd']]
     if file_digest(Path(toplevel) / 'initrd') not in initrds:
         raise ValueError('boot initrd differs from signed system')
-
-
-def firmware_entry(name):
-    path = Path('/sys/firmware/efi/efivars') / (name + '-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f')
-    body = read(path, maximum=1024)
-    if len(body) < 6 or len(body) % 2:
-        raise ValueError('invalid loader EFI variable')
-    return body[4:].decode('utf-16-le').rstrip('\0')
+    return row['id']
 
 
 def observed_system_versions():
@@ -179,8 +169,40 @@ def pin(toplevel, name):
         sync_dir(ROOTS)
 
 
+def keep_source_bootable(source):
+    """Before the candidate's boot loader installer runs, the firmware
+    default becomes a copy of the source's entry under a name no NixOS
+    installer removes: NixOS 26.11's installer renames every entry, the
+    source's too, and an EFI default naming a file that is gone would start
+    the installer's own default, the candidate."""
+    row = boot_entry(source['system_generation'], source['system_toplevel'])
+    if row['id'] != SOURCE_COPY:
+        entries = row['path'].parent
+        body = read(row['path'], maximum=64 * 1024)
+        temporary = entries / ('.' + SOURCE_COPY + '.tmp')
+        with temporary.open('wb') as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, entries / SOURCE_COPY)
+        sync_dir(entries)
+    set_default(SOURCE_COPY)
+
+
+def select_source(receipt):
+    """Make the source's own entry, under the name its installer gave it
+    last, the firmware default; the copy is then no longer needed."""
+    row = boot_entry(receipt['source_generation'], receipt['source_toplevel'])
+    set_default(row['id'])
+    copy = row['path'].parent / SOURCE_COPY
+    if row['id'] != SOURCE_COPY and copy.exists():
+        copy.unlink()
+        sync_dir(copy.parent)
+    return row['id']
+
+
 def restore_source(receipt):
-    set_default(receipt['source_loader_entry'])
+    select_source(receipt)
     run('bootctl', 'set-oneshot', '')
     run('nix-env', '--profile', PROFILE, '--switch-generation', receipt['source_generation'])
     if str(PROFILE.resolve()) != receipt['source_toplevel']:
@@ -195,9 +217,7 @@ def prune_candidate(receipt, keep_prepared=False):
         if generation == current()['system_generation']:
             raise ValueError('refusing to delete booted generation')
         run('nix-env', '--profile', PROFILE, '--delete-generations', generation)
-        entry = Path('/boot/loader/entries') / receipt['candidate_loader_entry']
-        entry.unlink(missing_ok=True)
-        sync_dir(entry.parent)
+        drop_stale_entries()
     if not keep_prepared:
         (ROOTS / ('pending-' + safe_attempt(receipt['attempt_id']))).unlink(missing_ok=True)
     if generation:
@@ -270,7 +290,7 @@ def recover_boot():
                 except ValueError:
                     candidate = None
                 if candidate and candidate != receipt['source_generation']:
-                    receipt.update(candidate_generation=candidate, candidate_loader_entry='nixos-generation-' + candidate + '.conf')
+                    receipt.update(candidate_generation=candidate)
             restore_source(receipt)
             prune_candidate(receipt)
             emit_status(receipt, 'failed', 'interrupted_preparation', 'preparation_interrupted', booted['system_generation'])
@@ -290,7 +310,7 @@ def recover_boot():
     safe_attempt(receipt['attempt_id'])
     if terminal_matches(receipt):
         # Completed durable success wins over a later manual retained boot.
-        set_default(receipt['candidate_loader_entry'])
+        set_default(boot_entry(receipt['candidate_generation'], receipt['system_toplevel'])['id'])
         cleanup(receipt)
         clear_transaction(receipt)
         return
@@ -319,7 +339,6 @@ def recover_boot():
 SOURCE_NEST = Path('/run/current-system/sw/bin/tiaris-nest')
 INVENTORY = Path('/usr/share/tiaris-nest/sqlite-migrations.json')
 PROFILES = Path('/nix/var/nix/profiles')
-ENTRIES = Path('/boot/loader/entries')
 
 
 class DatabaseIncompatible(ValueError):
@@ -380,10 +399,8 @@ def retire_generations(rows):
             raise ValueError('refusing to retire the booted or an invalid generation')
         if (PROFILES / ('system-' + generation + '-link')).is_symlink():
             run('nix-env', '--profile', PROFILE, '--delete-generations', generation)
-        entry = ENTRIES / row['loader_entry']
-        entry.unlink(missing_ok=True)
-        sync_dir(entry.parent)
         (ROOTS / ('good-' + generation)).unlink(missing_ok=True)
+    drop_stale_entries()
     retired = {row['system_generation'] for row in rows}
     known = load(KNOWN)
     save(KNOWN, {'schema': known['schema'],
@@ -652,18 +669,22 @@ def activate(prepared):
         receipt.update(schema='tiaris.nest.system-prepare-intent.v3', source_generation=source['system_generation'],
             source_toplevel=source['system_toplevel'], source_loader_entry=source['loader_entry'], source_installed=load(INSTALLED), source_known_good=load(KNOWN))
         save(PREPARE, receipt)
-        # Persistent EFI override protects the source before Nix rewrites loader.conf.
-        set_default(source['loader_entry'])
+        # Persistent EFI override protects the source before Nix rewrites
+        # loader.conf and, from NixOS 26.11 on, renames the entries.
+        keep_source_bootable(source)
         run('nix-env', '--profile', PROFILE, '--set', receipt['system_toplevel'], timeout=300)
         generation = generation_for(receipt['system_toplevel'])
         if generation == source['system_generation']:
             raise ValueError('candidate generation did not advance')
-        receipt.update(candidate_generation=generation, candidate_loader_entry='nixos-generation-' + generation + '.conf')
+        receipt.update(candidate_generation=generation)
         save(PREPARE, receipt)
         run(receipt['system_toplevel'] + '/bin/switch-to-configuration', 'boot', timeout=300)
-        set_default(source['loader_entry'])
-        verify_boot_entry(receipt['source_loader_entry'], receipt['source_toplevel'])
-        verify_boot_entry(receipt['candidate_loader_entry'], receipt['system_toplevel'])
+        # Both entries by what they start: the installer may have named them
+        # anew. The source's own entry is the default again.
+        verify_boot_entry(receipt['source_generation'], receipt['source_toplevel'])
+        receipt.update(source_loader_entry=select_source(receipt),
+                       candidate_loader_entry=verify_boot_entry(generation, receipt['system_toplevel']))
+        save(PREPARE, receipt)
         if not contact_fresh():
             # Arming takes a while and the link to Tiaris went meanwhile. The
             # candidate would not stay, so nothing is sealed: the Nest undoes
@@ -871,9 +892,8 @@ def retain(receipt, installed):
 def prune_obsolete(obsolete):
     for row in obsolete:
         run('nix-env', '--profile', PROFILE, '--delete-generations', row['system_generation'])
-        entry = Path('/boot/loader/entries') / row['loader_entry']
-        entry.unlink(missing_ok=True)
         (ROOTS / ('good-' + row['system_generation'])).unlink(missing_ok=True)
+    drop_stale_entries()
 
 
 def commit():
@@ -892,12 +912,12 @@ def commit():
             if hashlib.sha256(read(Path('/usr/share/tiaris-nest/sqlite-migrations.json'))).hexdigest() != receipt['sqlite_migrations_sha256']:
                 raise ValueError('booted migration inventory differs')
             verify_observed_versions(receipt['release']['required_system_versions'])
-            verify_boot_entry(receipt['candidate_loader_entry'], receipt['system_toplevel'])
+            candidate_entry = verify_boot_entry(receipt['candidate_generation'], receipt['system_toplevel'])
             # A receipt sealed by a release up to 0.2.177 does not say whether
             # PXE was active: it is required, as it was.
             await_health(receipt.get('source_pxe_active') is not False)
             save(COMMIT, {'schema': 'tiaris.nest.system-commit-intent.v3', 'pending_sha256': hashlib.sha256(read(PENDING)).hexdigest(), 'attempt_id': receipt['attempt_id']})
-            set_default(receipt['candidate_loader_entry'])
+            set_default(candidate_entry)
             installed = {'schema': 'tiaris.nest.installed-appliance.v3', 'release': receipt['release'],
                 'system_generation': receipt['candidate_generation'], 'system_toplevel': receipt['system_toplevel'],
                 'system_closure_sha256': receipt['system_closure_sha256'], 'at_rest_protection': 'none',

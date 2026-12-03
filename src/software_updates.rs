@@ -43,17 +43,16 @@ use tokio::{sync::Notify, time::sleep};
 use tracing::{info, warn};
 
 use crate::{
-    AppState,
-    build::{self, BUILTIN_LAST_MODIFIED, BUILTIN_NIXOS_RELEASE},
+    AppState, build,
     config::AppConfig,
     manage_source,
+    release_pin::{self, RELEASE_PIN},
     subprocess::run_bounded_command,
 };
 
 pub(crate) mod findings;
 mod local_work;
 
-pub const DEFAULT_CHANNEL: &str = "nixos-26.05";
 /// Report limit (Manage design §5).
 pub(crate) const MAX_REPORTED_DETECTED_COMMITS: i64 = 32;
 const MAX_REASON_DETAILS: usize = 50;
@@ -156,10 +155,18 @@ fn check_now() -> &'static Notify {
     CHECK_NOW.get_or_init(Notify::new)
 }
 
-/// Nest follows only the channel of its own NixOS release; moving to the
-/// next release is a Tiaris release.
+/// Nest follows only the channel of its own NixOS release
+/// (`release_pin::channel`); moving to the next release is a Nest release
+/// with the next pin.
 fn supported_channel(channel: &str) -> bool {
-    channel == format!("nixos-{BUILTIN_NIXOS_RELEASE}")
+    channel == release_pin::channel()
+}
+
+/// A channel name of any NixOS release, `nixos-YY.MM`.
+fn release_channel(channel: &str) -> bool {
+    channel
+        .strip_prefix("nixos-")
+        .is_some_and(crate::appliance::release_v3::nixos_version)
 }
 
 fn valid_commit(value: &str) -> bool {
@@ -184,8 +191,8 @@ struct CheckState {
     last_error: String,
 }
 
-/// An absent or corrupt record is the default state: the default channel and
-/// no pending request.
+/// An absent or corrupt record is the default state: no channel from Manage
+/// (this Nest's own) and no pending request.
 async fn check_state(data_dir: &Path) -> Result<CheckState> {
     Ok(crate::state_files::read::<CheckState>(
         &state_dir(data_dir),
@@ -194,7 +201,7 @@ async fn check_state(data_dir: &Path) -> Result<CheckState> {
         MAX_CHECK_STATE_BYTES,
     )
     .filter(|state| {
-        state.channel.as_deref().is_none_or(supported_channel)
+        state.channel.as_deref().is_none_or(release_channel)
             && [
                 &state.check_requested_at,
                 &state.check_handled_at,
@@ -233,8 +240,12 @@ fn parse_timestamp(value: Option<&str>) -> Option<DateTime<Utc>> {
 }
 
 /// The software-update lane of the Nest configuration Manage sends. Both
-/// fields are optional; an older Manage sends neither and Nest follows the
-/// default channel on its schedule.
+/// fields are optional; an older Manage sends neither and Nest follows its
+/// own release's channel on its schedule. Manage names the channel of its
+/// default pin: while it names another NixOS release than this Nest's
+/// (Tiaris moved to the next release before this Nest updated, or the other
+/// way round), nothing this Nest finds could be offered, so it does not
+/// check until the two agree.
 pub(crate) async fn apply_managed(
     data_dir: &Path,
     channel: Option<&Value>,
@@ -242,10 +253,8 @@ pub(crate) async fn apply_managed(
 ) -> Result<()> {
     let channel = match channel {
         None | Some(Value::Null) => None,
-        Some(Value::String(channel)) if supported_channel(channel) => Some(channel.clone()),
-        Some(_) => bail!(
-            "software_update_channel must be nixos-{BUILTIN_NIXOS_RELEASE}; this Nest does not cross NixOS releases"
-        ),
+        Some(Value::String(channel)) if release_channel(channel) => Some(channel.clone()),
+        Some(_) => bail!("software_update_channel must name a NixOS release channel"),
     };
     let requested = match check_requested_at {
         None | Some(Value::Null) => None,
@@ -480,15 +489,18 @@ pub(crate) async fn workstation_nixpkgs_commits(state: &AppState) -> Vec<String>
 }
 
 async fn ready_commits_in_use(db: &SqlitePool, data_dir: &Path) -> Result<Vec<String>> {
-    // The newest ready commit, and every one a Blueprint job this Nest holds
-    // uses.
+    // The newest ready commit of this release's channel, and every one a
+    // Blueprint job this Nest holds uses: after an update to the next NixOS
+    // release, the earlier release's commits only while Blueprints use them.
     let ready = detected_rows(data_dir)
         .await?
         .into_iter()
         .filter(|row| row.state == "ready")
         .collect::<Vec<_>>();
+    let channel = release_pin::channel();
     let newest = ready
         .iter()
+        .filter(|row| row.channel == channel)
         .max_by(|left, right| left.last_modified.cmp(&right.last_modified))
         .map(|row| row.commit_rev.clone());
     let in_use = commits_in_use(db).await?;
@@ -739,9 +751,12 @@ async fn check(state: &AppState, prepare: Prepare) -> Result<Checked> {
     let channel = check_state(data_dir)
         .await?
         .channel
-        .unwrap_or_else(|| DEFAULT_CHANNEL.to_string());
+        .unwrap_or_else(release_pin::channel);
     if !supported_channel(&channel) {
-        bail!("channel {channel} is not this Nest's NixOS release");
+        bail!(
+            "Tiaris follows {channel} and this Nest NixOS {}: it checks again once both follow one release",
+            RELEASE_PIN.release
+        );
     }
     let commit = channel_revision(&channel).await?;
     if !crate::config::workstation_nixpkgs_commits(&state.config).contains(&commit) {
@@ -890,13 +905,15 @@ async fn evaluate_and_record(
         existing.map(|row| row.nar_hash.as_str()),
     )
     .await?;
-    if metadata.last_modified <= BUILTIN_LAST_MODIFIED {
+    if metadata.last_modified <= RELEASE_PIN.last_modified {
         bail!("channel commit {commit} is not newer than the release pin");
     }
+    // Commits of an earlier release (kept while Blueprints use them) do not
+    // order this release's.
     let newest = detected_rows(&state.config.paths.data_dir)
         .await?
         .iter()
-        .filter(|row| row.commit_rev != commit)
+        .filter(|row| row.commit_rev != commit && row.channel == channel)
         .filter_map(|row| parse_timestamp(Some(&row.last_modified)))
         .map(|value| value.timestamp())
         .max();
@@ -969,7 +986,7 @@ async fn verify_provenance(channel: &str, commit: &str) -> Result<()> {
     if !matches!(on_branch.as_str(), "ahead" | "identical") {
         bail!("{commit} is not on NixOS/nixpkgs {channel} (compare status {on_branch})");
     }
-    let after_pin = github_compare(build::BUILTIN_NIXPKGS_COMMIT, commit).await?;
+    let after_pin = github_compare(RELEASE_PIN.commit, commit).await?;
     if after_pin != "ahead" {
         bail!("{commit} does not descend from the release pin (compare status {after_pin})");
     }
@@ -1339,10 +1356,11 @@ async fn evaluate_commit_in(
             ));
         }
     };
-    if evaluated.release != BUILTIN_NIXOS_RELEASE {
+    if evaluated.release != RELEASE_PIN.release {
         bail!(
-            "commit {commit} is NixOS {}, not {BUILTIN_NIXOS_RELEASE}; Nest does not cross releases",
-            evaluated.release
+            "commit {commit} is NixOS {}, not {}; Nest does not cross releases",
+            evaluated.release,
+            RELEASE_PIN.release
         );
     }
     let kernel = evaluated
@@ -1368,7 +1386,7 @@ async fn evaluate_commit_in(
     )?;
     write_reference_flake(
         &pin_flake,
-        &build::nixpkgs_flake_ref(build::BUILTIN_NIXPKGS_COMMIT, None)?,
+        &build::nixpkgs_flake_ref(RELEASE_PIN.commit, None)?,
         manage_source_url,
     )?;
     let installable =

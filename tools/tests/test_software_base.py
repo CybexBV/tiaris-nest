@@ -74,6 +74,21 @@ class SoftwareBaseToolTests(unittest.TestCase):
         path.write_text(output)
         return path
 
+    def test_release_pins_come_from_the_pin_file_with_an_earlier_release_during_a_move(self) -> None:
+        pin = (REPOSITORY / "release" / "nixpkgs.nix").read_text()
+        moved = self.directory / "nixpkgs.nix"
+        moved.write_text(pin.replace(
+            "  previous = [\n  ];",
+            "  previous = [\n"
+            '    { revision = "1111111111111111111111111111111111111111"; release = "25.11"; lastModified = 1780000000; }\n'
+            "  ];",
+        ))
+        current, *previous = self.module["release_pins"](moved)
+        self.assertEqual(current, self.module["release_pins"]()[0])
+        self.assertEqual(current["channel"], f"nixos-{current['release']}")
+        self.assertEqual([(entry["revision"], entry["channel"], entry["builtin_base_id"]) for entry in previous],
+                         [("1" * 40, "nixos-25.11", "nixos-25.11-2026-05-28")])
+
     def test_draft_lists_only_fixed_advisories_by_severity(self) -> None:
         document = json.loads(self.draft().read_text())
         self.assertEqual(document["kind"], "security")

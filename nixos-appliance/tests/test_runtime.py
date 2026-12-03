@@ -642,6 +642,7 @@ class Recovery(unittest.TestCase):
         self.actions = {}
         for name in ('restore_source', 'prune_candidate', 'cleanup', 'emit_status', 'set_default'):
             self.actions[name] = self.enterContext(patch.object(update, name))
+        self.enterContext(patch.object(update, 'boot_entry', lambda generation, toplevel: {'id': 'entry-' + generation + toplevel}))
         self.enterContext(patch.object(update, 'terminal_matches', return_value=False))
         self.enterContext(patch.object(update, 'ROOTS', self.directory / 'roots'))
 
@@ -681,7 +682,8 @@ class Recovery(unittest.TestCase):
         self.paths['PENDING'].write_bytes(state.canonical(self.receipt))
         with patch.object(update, 'terminal_matches', return_value=True):
             update.recover_boot()
-        self.actions['set_default'].assert_called_once_with('nixos-generation-2.conf')
+        # By what the entry starts: the name in the seal may be gone.
+        self.actions['set_default'].assert_called_once_with('entry-2/candidate')
         self.actions['restore_source'].assert_not_called()
         self.actions['emit_status'].assert_not_called()
 
@@ -712,8 +714,10 @@ class SchemaRehearsal(unittest.TestCase):
         self.enterContext(patch.object(update, 'INVENTORY', self.inventory))
         self.enterContext(patch.object(update, 'KNOWN', self.directory / 'known'))
         self.enterContext(patch.object(update, 'ROOTS', self.directory / 'roots'))
-        self.enterContext(patch.object(update, 'ENTRIES', self.directory / 'entries'))
+        self.enterContext(patch.object(state, 'ENTRIES', self.directory / 'entries'))
         self.enterContext(patch.object(update, 'PROFILES', self.directory / 'profiles'))
+        self.enterContext(patch.object(state, 'PROFILE', self.directory / 'profiles/system'))
+        self.enterContext(patch.object(state, 'read', lambda path, **kw: path.read_bytes()))
         self.enterContext(patch.object(update, 'read', lambda path, **kw: path.read_bytes()))
         self.enterContext(patch.object(update, 'load', lambda path, **kw: copy.deepcopy(self.known)))
         self.enterContext(patch.object(update, 'save', lambda path, value: self.saved.__setitem__(path, value)))
@@ -722,6 +726,8 @@ class SchemaRehearsal(unittest.TestCase):
         self.calls = []
         def run(*arguments, **kwargs):
             self.calls.append([str(a) for a in arguments])
+            if '--delete-generations' in self.calls[-1]:
+                (self.directory / 'profiles' / ('system-' + self.calls[-1][-1] + '-link')).unlink()
             if 'rehearse-appliance-database' in self.calls[-1]:
                 (self.cache.parent / 'database-rehearsal.sqlite').write_bytes(b'copy')
             return ''
@@ -765,16 +771,21 @@ class SchemaRehearsal(unittest.TestCase):
         (self.directory / 'profiles').mkdir()
         (self.directory / 'profiles/system-5-link').symlink_to('/nix/store/older')
         (self.directory / 'entries').mkdir()
-        (self.directory / 'entries/nixos-generation-5.conf').write_text('entry')
+        (self.directory / 'profiles/system-6-link').symlink_to('/nix/store/evolving')
+        # Both names a retired generation may have: NixOS 26.05's, and
+        # 26.11's left behind after a rollback to 26.05.
+        for name, generation, toplevel in (('nixos-generation-5.conf', '5', 'older'), ('nixos-' + 'a' * 64 + '.conf', '5', 'older'),
+                                           ('nixos-' + 'b' * 64 + '.conf', '6', 'evolving')):
+            (self.directory / 'entries' / name).write_text(
+                f'title NixOS\nversion Generation {generation} x, built on 2026-12-03\noptions init=/nix/store/{toplevel}/init\n')
         (self.directory / 'roots').mkdir()
         (self.directory / 'roots/good-5').symlink_to('/nix/store/older')
         update.retire_generations([self.known['generations'][2]])
         self.assertEqual(self.calls, [['nix-env', '--profile', str(update.PROFILE), '--delete-generations', '5']])
-        self.assertFalse((self.directory / 'entries/nixos-generation-5.conf').exists())
+        self.assertEqual(sorted(path.name for path in (self.directory / 'entries').iterdir()), ['nixos-' + 'b' * 64 + '.conf'])
         self.assertFalse((self.directory / 'roots/good-5').is_symlink())
         self.assertEqual([row['system_generation'] for row in self.saved[self.directory / 'known']['generations']], ['7', '6'])
         # A repeat after a crash finds the profile gone and prunes nothing twice.
-        (self.directory / 'profiles/system-5-link').unlink()
         self.calls.clear()
         update.retire_generations([self.known['generations'][2]])
         self.assertEqual(self.calls, [])
@@ -813,20 +824,24 @@ class BootAnchors(unittest.TestCase):
                 (system / name).write_bytes(name.encode() * 100)
                 (boot / 'EFI/nixos' / name).write_bytes((system / name).read_bytes())
             entry = boot / 'loader/entries/nixos-generation-2.conf'
-            valid = f'linux /EFI/nixos/kernel\ninitrd /EFI/nixos/initrd\noptions init={system}/init quiet\n'
+            valid = f'version Generation 2 x\nlinux /EFI/nixos/kernel\ninitrd /EFI/nixos/initrd\noptions init={system}/init quiet\n'
             entry.write_text(valid)
-            with patch.object(update, 'read', lambda path, **kw: path.read_bytes()):
-                update.verify_boot_entry(entry.name, str(system), boot)
+            with patch.object(update, 'read', lambda path, **kw: path.read_bytes()), \
+                    patch.object(state, 'read', lambda path, **kw: path.read_bytes()):
+                self.assertEqual(update.verify_boot_entry('2', str(system), boot / 'loader/entries'), entry.name)
                 (boot / 'EFI/nixos/kernel').write_bytes(b'corrupted')
                 with self.assertRaisesRegex(ValueError, 'kernel differs'):
-                    update.verify_boot_entry(entry.name, str(system), boot)
+                    update.verify_boot_entry('2', str(system), boot / 'loader/entries')
                 (boot / 'EFI/nixos/kernel').write_bytes((system / 'kernel').read_bytes())
                 (boot / 'EFI/nixos/initrd').unlink()
                 with self.assertRaisesRegex(ValueError, 'missing or linked'):
-                    update.verify_boot_entry(entry.name, str(system), boot)
+                    update.verify_boot_entry('2', str(system), boot / 'loader/entries')
                 entry.write_text(valid.replace(str(system), '/different'))
+                with self.assertRaisesRegex(ValueError, 'no boot entry starts generation 2'):
+                    update.verify_boot_entry('2', str(system), boot / 'loader/entries')
+                entry.write_text(valid.replace('linux', 'efi'))
                 with self.assertRaisesRegex(ValueError, 'exact signed system'):
-                    update.verify_boot_entry(entry.name, str(system), boot)
+                    update.verify_boot_entry('2', str(system), boot / 'loader/entries')
 
     def test_actual_kernel_mismatch_cannot_commit(self):
         expected = {'kernel': '6.18.38', 'nix': '2.34.7', 'systemd-boot': '260.2', 'tiaris-nest': '0.2.5'}
@@ -953,8 +968,10 @@ class ContactBeforeTheRestart(unittest.TestCase):
                                 ('emit_status', lambda receipt, *status: calls.append(status)),
                                 ('run', lambda *command, **kw: calls.append(command[:2]) if command[0] == 'systemctl' else None)):
                 stack.enter_context(patch.object(update, name, value))
-            for name in ('verify_store_closure', 'boot_space', 'set_default', 'verify_boot_entry'):
+            for name in ('verify_store_closure', 'boot_space', 'set_default', 'keep_source_bootable'):
                 stack.enter_context(patch.object(update, name))
+            stack.enter_context(patch.object(update, 'select_source', lambda receipt: source['loader_entry']))
+            stack.enter_context(patch.object(update, 'verify_boot_entry', lambda generation, toplevel: 'nixos-generation-' + generation + '.conf'))
             stack.enter_context(patch.object(update.os, 'sync'))
             update.activate(prepared)
             return calls, json.loads(pending.read_text()) if pending.exists() else None
