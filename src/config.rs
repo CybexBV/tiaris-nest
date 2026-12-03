@@ -172,6 +172,28 @@ pub(crate) fn governed_blueprint_build_target() -> BuildTargetConfig {
     }
 }
 
+/// The Blueprint target the appliance provisioning wrote, at whatever pin.
+/// `config.toml` is written once, at install, with the pin of the release
+/// installed then; it is never rewritten. So such a target means "this
+/// Nest release's pins": loading the configuration moves it to the release
+/// pin, and it also builds the pins of an earlier release during a move
+/// (`release_pin`).
+pub(crate) fn is_governed_blueprint_target(target: &BuildTargetConfig) -> bool {
+    let governed = governed_blueprint_build_target();
+    target.artifact_type == governed.artifact_type
+        && target.target == governed.target
+        && target.system == governed.system
+        && target.attr == governed.attr
+        && pinned_nixpkgs_revision(&target.flake).is_ok()
+}
+
+/// Whether `target` builds Blueprints at nixpkgs `commit` without a detected
+/// commit: its own pin, or, for the governed target, a pin of this release.
+pub(crate) fn target_builds_release_commit(target: &BuildTargetConfig, commit: &str) -> bool {
+    pinned_nixpkgs_revision(&target.flake).is_ok_and(|pin| pin == commit)
+        || (is_governed_blueprint_target(target) && crate::release_pin::is_release_pin(commit))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CacheConfig {
@@ -425,6 +447,9 @@ impl AppConfig {
             normalize_allowed_systems(&self.build.allowed_systems, "build.allowed_systems")?;
         for target in &mut self.build.targets {
             normalize_build_target_config(target)?;
+            if is_governed_blueprint_target(target) {
+                target.flake = governed_blueprint_build_target().flake;
+            }
         }
         self.cache.root_dir =
             normalize_absolute_config_path("cache.root_dir", &self.cache.root_dir)?;
@@ -789,16 +814,26 @@ fn normalize_build_target_config(target: &mut BuildTargetConfig) -> anyhow::Resu
 }
 
 /// Workstation nixpkgs commits this Nest builds Blueprints on: the reviewed
-/// pins of its Blueprint build targets. Tiaris offers a software base only
-/// when every builder Nest reports its commit.
+/// pins of its Blueprint build targets (for the governed target, every pin
+/// of this release: `release_pin::release_pins`). Tiaris offers a software
+/// base only when every builder Nest reports its commit.
 pub fn workstation_nixpkgs_commits(config: &AppConfig) -> Vec<String> {
     let mut commits: Vec<String> = config
         .build
         .targets
         .iter()
         .filter(|target| matches!(target.target.as_str(), "blueprint" | "desktop_experience"))
-        .filter_map(|target| pinned_nixpkgs_revision(&target.flake).ok())
-        .map(str::to_ascii_lowercase)
+        .flat_map(|target| {
+            let own = pinned_nixpkgs_revision(&target.flake)
+                .ok()
+                .map(str::to_string);
+            let release = is_governed_blueprint_target(target)
+                .then(|| crate::release_pin::release_pins().map(|pin| pin.commit.to_string()))
+                .into_iter()
+                .flatten();
+            own.into_iter().chain(release)
+        })
+        .map(|commit| commit.to_ascii_lowercase())
         .collect();
     commits.sort();
     commits.dedup();
@@ -1236,6 +1271,43 @@ mod tests {
         );
         config.build.targets.clear();
         assert!(workstation_nixpkgs_commits(&config).is_empty());
+    }
+
+    #[test]
+    fn a_target_installed_at_an_earlier_pin_builds_this_releases_pins() {
+        // config.toml keeps the pin of the release the Nest was installed
+        // with; after an update the Nest builds at its own release's pins.
+        let installed = "1".repeat(40);
+        let raw = format!(
+            "[[build.targets]]\nartifact_type = \"nixos_closure\"\ntarget = \"blueprint\"\n\
+             system = \"x86_64-linux\"\nflake = \"github:NixOS/nixpkgs/{installed}\"\n\
+             attr = \"packages.x86_64-linux.desktop-experience\"\n\n\
+             [[build.targets]]\nartifact_type = \"nixos_closure\"\ntarget = \"blueprint\"\n\
+             system = \"x86_64-linux\"\nflake = \"github:NixOS/nixpkgs/{installed}\"\n\
+             attr = \"packages.x86_64-linux.custom\"\n"
+        );
+        let config =
+            AppConfig::from_toml_str(&raw, Path::new("/etc/tiaris-nest/config.toml")).unwrap();
+        let governed = &config.build.targets[0];
+        assert_eq!(governed.flake, governed_blueprint_build_target().flake);
+        for pin in crate::release_pin::release_pins() {
+            assert!(target_builds_release_commit(governed, pin.commit));
+        }
+        assert!(!target_builds_release_commit(governed, &installed));
+        // Any other target keeps its own pin and builds only that.
+        let custom = &config.build.targets[1];
+        assert_eq!(custom.flake, format!("github:NixOS/nixpkgs/{installed}"));
+        assert!(target_builds_release_commit(custom, &installed));
+        assert!(!target_builds_release_commit(
+            custom,
+            RELEASE_NIXPKGS_REVISION
+        ));
+        let mut expected = crate::release_pin::release_pins()
+            .map(|pin| pin.commit.to_string())
+            .chain([installed])
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(workstation_nixpkgs_commits(&config), expected);
     }
 
     #[test]

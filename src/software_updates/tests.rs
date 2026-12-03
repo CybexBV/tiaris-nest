@@ -216,7 +216,7 @@ async fn a_commit_that_builds_only_what_the_release_pin_builds_is_ready() {
     // download are not a compile: they do not hold the commit back.
     let fake = fake_nix(
         "ready",
-        Some(evaluated_release("26.05")),
+        Some(evaluated_release(RELEASE_PIN.release)),
         &[AGENT_DRV, INITRD_DRV, UNITS_DRV, FETCH_DRV],
     );
     let outcome = evaluate(&fake).await.unwrap();
@@ -227,7 +227,7 @@ async fn a_commit_that_builds_only_what_the_release_pin_builds_is_ready() {
 async fn a_compile_the_release_pin_does_not_do_blocks_with_its_name() {
     let fake = fake_nix(
         "source",
-        Some(evaluated_release("26.05")),
+        Some(evaluated_release(RELEASE_PIN.release)),
         &[AGENT_DRV, UNITS_DRV, FIREFOX_DRV],
     );
     let outcome = evaluate(&fake).await.unwrap();
@@ -243,7 +243,11 @@ async fn evaluation_failures_block_with_evaluation_failed() {
     assert_eq!(outcome.reason, Some(REASON_EVALUATION_FAILED));
     assert_eq!(outcome.details, vec!["nixpkgs"]);
 
-    let fake = fake_nix("dry-run", Some(evaluated_release("26.05")), &[AGENT_DRV]);
+    let fake = fake_nix(
+        "dry-run",
+        Some(evaluated_release(RELEASE_PIN.release)),
+        &[AGENT_DRV],
+    );
     std::fs::write(fake.root.join("fail-dry-run"), "").unwrap();
     let outcome = evaluate(&fake).await.unwrap();
     assert_eq!(outcome.reason, Some(REASON_EVALUATION_FAILED));
@@ -251,7 +255,7 @@ async fn evaluation_failures_block_with_evaluation_failed() {
 
     let fake = fake_nix(
         "unsafe-references",
-        Some(evaluated_release("26.05")),
+        Some(evaluated_release(RELEASE_PIN.release)),
         &[AGENT_DRV],
     );
     std::fs::write(fake.root.join("references.json"), r#"["../../etc"]"#).unwrap();
@@ -262,7 +266,8 @@ async fn evaluation_failures_block_with_evaluation_failed() {
 
 #[tokio::test]
 async fn a_commit_of_another_nixos_release_is_never_recorded() {
-    let fake = fake_nix("release", Some(evaluated_release("26.11")), &[]);
+    // Never this Nest's own release, whatever its pin.
+    let fake = fake_nix("release", Some(evaluated_release("99.11")), &[]);
     let error = evaluate(&fake).await.unwrap_err().to_string();
     assert!(error.contains("does not cross releases"), "{error}");
 }
@@ -331,15 +336,27 @@ async fn manage_names_the_channel_and_requests_checks_without_crossing_releases(
     let data = stores.data.as_path();
     apply_managed(data, None, None).await.unwrap();
     assert_eq!(check_state(data).await.unwrap().channel, None);
-    apply_managed(data, Some(&json!("nixos-26.05")), None)
+    let own = release_pin::channel();
+    apply_managed(data, Some(&json!(own)), None).await.unwrap();
+    assert_eq!(check_state(data).await.unwrap().channel, Some(own.clone()));
+    assert!(supported_channel(&own));
+    // Tiaris names another NixOS release than this Nest's while one of the
+    // two has moved and the other not: the setting is kept, not an error,
+    // and the check waits until both follow one release.
+    let other = if own == "nixos-26.05" {
+        "nixos-26.11"
+    } else {
+        "nixos-26.05"
+    };
+    apply_managed(data, Some(&json!(other)), None)
         .await
         .unwrap();
     assert_eq!(
         check_state(data).await.unwrap().channel.as_deref(),
-        Some("nixos-26.05")
+        Some(other)
     );
+    assert!(!supported_channel(other));
     for channel in [
-        json!("nixos-26.11"),
         json!("nixos-unstable"),
         json!("nixos-26.05-small"),
         json!(5),
@@ -408,6 +425,73 @@ fn blocked_outcome() -> DetectedOutcome {
 }
 
 #[tokio::test]
+async fn after_a_move_to_the_next_release_earlier_commits_stay_only_while_used() {
+    // A ready commit of the earlier release's channel, newer than this
+    // release's newest one (the earlier release still got fixes): this Nest
+    // follows only its own channel, so it is not "the newest", but a
+    // Blueprint released on it keeps building until its update moves it.
+    let stores = stores("earlier-release").await;
+    let (pool, data) = (&stores.pool, stores.data.as_path());
+    let earlier = "4444444444444444444444444444444444444444";
+    let earlier_channel = format!(
+        "nixos-{}",
+        if RELEASE_PIN.release == "26.05" {
+            "25.11"
+        } else {
+            "26.05"
+        }
+    );
+    store_detected(
+        pool,
+        data,
+        COMMIT,
+        &release_pin::channel(),
+        &metadata(1_793_294_725),
+        &ready_outcome(),
+    )
+    .await
+    .unwrap();
+    store_detected(
+        pool,
+        data,
+        earlier,
+        &earlier_channel,
+        &metadata(1_793_400_000),
+        &ready_outcome(),
+    )
+    .await
+    .unwrap();
+    let mut config = AppConfig::default();
+    config.build.targets = vec![crate::config::governed_blueprint_build_target()];
+    config.paths.data_dir = data.to_path_buf();
+    let state = AppState::new(config, pool.clone());
+    let release_pins = || release_pin::release_pins().map(|pin| pin.commit.to_string());
+    let mut expected = release_pins()
+        .chain([COMMIT.to_string()])
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(workstation_nixpkgs_commits(&state).await, expected);
+    sqlx::query(
+        "INSERT INTO nest_build_jobs (requested_artifact_type, build_spec, status, created_at, updated_at)
+         VALUES ('nixos_closure', ?, 'succeeded', '2026-10-31T00:00:00Z', '2026-10-31T00:00:00Z')",
+    )
+    .bind(json!({"nixpkgs_commit": earlier}).to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut expected = release_pins()
+        .chain([COMMIT.to_string(), earlier.to_string()])
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(workstation_nixpkgs_commits(&state).await, expected);
+    assert!(ready_commit(data, earlier).await.unwrap().is_some());
+    // Reported to Manage with its own channel, in-use commits first.
+    let reported = report(pool, data).await.unwrap();
+    assert_eq!(reported[0].commit, earlier);
+    assert_eq!(reported[0].channel, earlier_channel);
+}
+
+#[tokio::test]
 async fn ready_commits_are_admitted_reported_and_kept_while_used() {
     let stores = stores("ready").await;
     let (pool, data) = (&stores.pool, stores.data.as_path());
@@ -417,7 +501,7 @@ async fn ready_commits_are_admitted_reported_and_kept_while_used() {
         pool,
         data,
         older_ready,
-        DEFAULT_CHANNEL,
+        &release_pin::channel(),
         &metadata(1_792_000_000),
         &ready_outcome(),
     )
@@ -427,7 +511,7 @@ async fn ready_commits_are_admitted_reported_and_kept_while_used() {
         pool,
         data,
         COMMIT,
-        DEFAULT_CHANNEL,
+        &release_pin::channel(),
         &metadata(1_793_294_725),
         &ready_outcome(),
     )
@@ -437,7 +521,7 @@ async fn ready_commits_are_admitted_reported_and_kept_while_used() {
         pool,
         data,
         blocked,
-        DEFAULT_CHANNEL,
+        &release_pin::channel(),
         &metadata(1_793_400_000),
         &blocked_outcome(),
     )
@@ -463,7 +547,7 @@ async fn ready_commits_are_admitted_reported_and_kept_while_used() {
         value[1],
         json!({
             "commit": COMMIT,
-            "channel": "nixos-26.05",
+            "channel": release_pin::channel(),
             "last_modified": "2026-10-29T17:25:25Z",
             "nar_hash": NAR_HASH,
             "kernel_version": "6.18.59",
@@ -480,14 +564,14 @@ async fn ready_commits_are_admitted_reported_and_kept_while_used() {
         artifact_type: "nixos_closure".to_string(),
         target: "blueprint".to_string(),
         system: "x86_64-linux".to_string(),
-        flake: format!("github:NixOS/nixpkgs/{}", build::BUILTIN_NIXPKGS_COMMIT),
+        flake: format!("github:NixOS/nixpkgs/{}", RELEASE_PIN.commit),
         attr: "packages.x86_64-linux.desktop-experience".to_string(),
     }];
     config.paths.data_dir = data.to_path_buf();
     let state = AppState::new(config, pool.clone());
     assert_eq!(
         workstation_nixpkgs_commits(&state).await,
-        [COMMIT, build::BUILTIN_NIXPKGS_COMMIT]
+        [COMMIT, RELEASE_PIN.commit]
     );
     // An older ready commit stays while a Blueprint job this Nest holds uses it.
     sqlx::query(
@@ -500,7 +584,7 @@ async fn ready_commits_are_admitted_reported_and_kept_while_used() {
     .unwrap();
     assert_eq!(
         workstation_nixpkgs_commits(&state).await,
-        [older_ready, COMMIT, build::BUILTIN_NIXPKGS_COMMIT]
+        [older_ready, COMMIT, RELEASE_PIN.commit]
     );
     // The full list goes first with the ready commits still in use.
     assert_eq!(
@@ -534,7 +618,7 @@ async fn inconsistent_or_corrupt_detected_records_are_not_used() {
         pool,
         data,
         COMMIT,
-        DEFAULT_CHANNEL,
+        &release_pin::channel(),
         &metadata(1_793_294_725),
         &ready_outcome(),
     )
@@ -584,7 +668,7 @@ async fn inconsistent_or_corrupt_detected_records_are_not_used() {
         pool,
         data,
         COMMIT,
-        DEFAULT_CHANNEL,
+        &release_pin::channel(),
         &metadata(1_793_294_725),
         &ready_outcome(),
     )
@@ -611,7 +695,7 @@ async fn detected_records_are_bounded_keeping_ready_commits_in_use() {
         pool,
         data,
         &commit(1),
-        DEFAULT_CHANNEL,
+        &release_pin::channel(),
         &metadata(1_792_000_000),
         &ready_outcome(),
     )
@@ -622,7 +706,7 @@ async fn detected_records_are_bounded_keeping_ready_commits_in_use() {
             pool,
             data,
             &commit(index),
-            DEFAULT_CHANNEL,
+            &release_pin::channel(),
             &metadata(1_792_000_000 + index as i64),
             &DetectedOutcome::blocked(String::new(), REASON_EVALUATION_FAILED, Vec::new()),
         )
@@ -749,7 +833,7 @@ async fn only_shipped_references_are_evaluated_never_organization_jobs() {
     // shipped reference Blueprints and the plain profiles.
     let fake = fake_nix(
         "references-only",
-        Some(evaluated_release("26.05")),
+        Some(evaluated_release(RELEASE_PIN.release)),
         &[AGENT_DRV],
     );
     let root = fake.root.clone();
@@ -821,7 +905,7 @@ fn failed_checks_are_tried_again_at_most_daily() {
     let now = Utc.with_ymd_and_hms(2026, 10, 31, 12, 0, 0).unwrap();
     let row = |reason: Option<&str>, hours_ago: i64| DetectedRow {
         commit_rev: COMMIT.to_string(),
-        channel: DEFAULT_CHANNEL.to_string(),
+        channel: release_pin::channel(),
         last_modified: "2026-10-29T17:25:25Z".to_string(),
         nar_hash: NAR_HASH.to_string(),
         kernel_version: String::new(),
@@ -864,7 +948,7 @@ async fn startup_forgets_what_another_nest_build_held_back() {
             pool,
             data,
             commit,
-            DEFAULT_CHANNEL,
+            &release_pin::channel(),
             &metadata(1_793_294_725),
             &outcome,
         )
@@ -930,7 +1014,7 @@ async fn ready_commits_of_an_older_nest_are_taken_over_and_its_records_left_alon
     let older = older_nests_detected_dir(data);
     let record = |commit: &str, reason: Value| {
         json!({
-            "commit_rev": commit, "channel": DEFAULT_CHANNEL,
+            "commit_rev": commit, "channel": release_pin::channel(),
             "last_modified": "2026-11-01T00:00:00Z", "nar_hash": NAR_HASH,
             "kernel_version": "6.18.59",
             "state": if reason.is_null() { "ready" } else { "blocked" },
@@ -983,7 +1067,7 @@ async fn ready_commits_of_an_older_nest_are_taken_over_and_its_records_left_alon
             pool,
             data,
             commit,
-            DEFAULT_CHANNEL,
+            &release_pin::channel(),
             &metadata(1_793_294_725),
             &outcome,
         )
@@ -1043,7 +1127,7 @@ async fn only_an_updated_nest_looks_at_the_channel_when_it_starts() {
         pool,
         data,
         COMMIT,
-        DEFAULT_CHANNEL,
+        &release_pin::channel(),
         &metadata(1_793_294_725),
         &ready_outcome(),
     )
@@ -1063,8 +1147,8 @@ async fn only_an_updated_nest_looks_at_the_channel_when_it_starts() {
 #[ignore]
 async fn real_commit_provenance() {
     let commit = std::env::var("TIARIS_SOFTWARE_UPDATE_COMMIT").unwrap();
-    let channel = std::env::var("TIARIS_SOFTWARE_UPDATE_CHANNEL")
-        .unwrap_or_else(|_| DEFAULT_CHANNEL.to_string());
+    let channel =
+        std::env::var("TIARIS_SOFTWARE_UPDATE_CHANNEL").unwrap_or_else(|_| release_pin::channel());
     eprintln!(
         "provenance: {:?}",
         verify_provenance(&channel, &commit).await
@@ -1073,7 +1157,11 @@ async fn real_commit_provenance() {
 
 #[tokio::test]
 async fn the_check_keeps_one_private_store_at_a_time() {
-    let fake = fake_nix("one-store", Some(evaluated_release("26.05")), &[AGENT_DRV]);
+    let fake = fake_nix(
+        "one-store",
+        Some(evaluated_release(RELEASE_PIN.release)),
+        &[AGENT_DRV],
+    );
     let root = fake.root.clone();
     let outcome = evaluate_with(&fake, true).await.unwrap();
     let stores = std::fs::read_to_string(root.join("stores")).unwrap();
@@ -1145,7 +1233,7 @@ async fn a_check_short_of_disk_space_records_insufficient_disk() {
         pool,
         data,
         COMMIT,
-        DEFAULT_CHANNEL,
+        &release_pin::channel(),
         &metadata(1_793_294_725),
         &DetectedOutcome::blocked(
             String::new(),
