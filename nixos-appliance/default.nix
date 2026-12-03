@@ -15,7 +15,8 @@ let
     assert builtins.match "[0-9a-f]{40}" nixpkgsCheckRevision != null
       || throw "nixpkgsCheckRevision must be a full nixpkgs commit";
     { revision = nixpkgsCheckRevision;
-      url = "https://github.com/NixOS/nixpkgs/archive/${nixpkgsCheckRevision}.tar.gz"; };
+      url = "https://github.com/NixOS/nixpkgs/archive/${nixpkgsCheckRevision}.tar.gz";
+      release = lib.trivial.release; };
   nixpkgs = builtins.fetchTarball (builtins.intersectAttrs { url = null; sha256 = null; } pin);
   pkgs = import nixpkgs { inherit system; };
   lib = pkgs.lib;
