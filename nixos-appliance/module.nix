@@ -213,6 +213,18 @@ in {
       after = [ "local-fs.target" "systemd-tmpfiles-setup.service" ]; unitConfig.DefaultDependencies = false;
       unitConfig.RequiresMountsFor = [ "/var/lib/tiaris-nest/control" ];
     };
+    # systemd 262 (NixOS 26.11) adds this socket; systemd-resolved connects to
+    # it at once and again on every reload. While network-render fails (no
+    # approved plan yet), each connection starts networkd, which fails on
+    # render: render reaches its start limit within a second and networkd
+    # stays down after the plan arrives. Listen only once render succeeded
+    # (networkd's Sockets= still pulls it in when networkd starts). A drop-in:
+    # 26.05 has no such socket and ignores it.
+    systemd.sockets.systemd-networkd-resolve-hook = {
+      overrideStrategy = "asDropin";
+      requires = [ "tiaris-nest-network-render.service" ];
+      after = [ "tiaris-nest-network-render.service" ];
+    };
     # The start-up checks, at every start (the name is historical). They read
     # only the Nest's own disk and never wait for the network or for Tiaris:
     # nginx, the boot file server, SSH and the Nest service require this unit,
