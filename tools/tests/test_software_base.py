@@ -4,6 +4,7 @@ import base64
 import contextlib
 import io
 import json
+import re
 from pathlib import Path
 import runpy
 import subprocess
@@ -77,11 +78,13 @@ class SoftwareBaseToolTests(unittest.TestCase):
     def test_release_pins_come_from_the_pin_file_with_an_earlier_release_during_a_move(self) -> None:
         pin = (REPOSITORY / "release" / "nixpkgs.nix").read_text()
         moved = self.directory / "nixpkgs.nix"
-        moved.write_text(pin.replace(
-            "  previous = [\n  ];",
+        # Whatever the pin file holds now, `previous` names one 25.11 pin.
+        moved.write_text(re.sub(
+            r"  previous = \[\n(?:    .*\n)*  \];",
             "  previous = [\n"
             '    { revision = "1111111111111111111111111111111111111111"; release = "25.11"; lastModified = 1780000000; }\n'
             "  ];",
+            pin,
         ))
         current, *previous = self.module["release_pins"](moved)
         self.assertEqual(current, self.module["release_pins"]()[0])

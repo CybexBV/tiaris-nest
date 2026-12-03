@@ -204,7 +204,9 @@ class SoftwareBaseTrackerTests(unittest.TestCase):
 
     def test_main_writes_status_and_reports_errors(self) -> None:
         output = self.directory / "out"
-        with mock.patch.object(self.tool, "channel_commit", return_value=PIN), \
+        # The default channel is the pin's, whose newest commit is the pin.
+        pinned = self.tool.RELEASE_PINS[0]["revision"]
+        with mock.patch.object(self.tool, "channel_commit", return_value=pinned), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.tool.main(["check", "--output-dir", str(output)]), 0)
         self.assertEqual(json.loads((output / "status.json").read_text())["state"], "current")
