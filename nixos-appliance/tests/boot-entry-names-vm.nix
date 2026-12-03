@@ -183,4 +183,4 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
         restart()
         assert variant() == "next", variant()
   '';
-})
+}) { system = "x86_64-linux"; }
