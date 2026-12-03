@@ -62,10 +62,12 @@ Manage offers it as a software update.
   Manage evaluates at once. Right after an update of this Nest the channel is
   looked at once more, and a commit to evaluate waits for a quiet Nest too:
   the Nest builds first what waited for its update. The
-  channel is `software_update_channel`, default `nixos-26.05`; Nest refuses any
-  channel of another NixOS release, and a commit whose `lib.trivial.release`
-  differs is never recorded. Only Nests with Blueprint targets that report to
-  Manage check.
+  channel is `software_update_channel`, default the channel of the release
+  pin's NixOS release (`release/nixpkgs.nix`). A channel of another NixOS
+  release is stored but not checked until Manage names this Nest's own
+  (during a move to the next release, below), and a commit whose
+  `lib.trivial.release` differs from the pin's is never recorded. Only Nests
+  with Blueprint targets that report to Manage check.
 - **Fetch.** `https://channels.nixos.org/<channel>/git-revision` names the
   commit. `nix flake metadata` records its `lastModified` and `narHash`; every
   later fetch uses `github:NixOS/nixpkgs/<commit>?narHash=<recorded>`: the
@@ -297,8 +299,8 @@ base the release can build, not only the newest.
 ## Tracking the channel
 
 The `Software base tracker` workflow runs daily (and on demand) and calls
-`tools/software-base-tracker.py check`. When `nixos-26.05` names a commit that
-no published base carries, it:
+`tools/software-base-tracker.py check`. When the release pin's channel (for
+example `nixos-26.05`) names a commit that no published base carries, it:
 
 - evaluates a reference set of workstation packages (kernel, desktops, common
   apps, system services) at the newest published base and at the channel
@@ -343,3 +345,42 @@ What is still open for bases Tiaris publishes itself:
    the published assets, and verify it with `software-base.py verify`.
 
 Until then, Manage shows the built-in base only and offers no update.
+
+## A new NixOS release
+
+Moving the Nest to the next NixOS release changes `release/nixpkgs.nix` only
+(and its copy in Manage, `deploy/nixos/nest-nixpkgs-pin.nix`). Everything
+that names the release reads it from there at build time: `build.rs` (the
+Blueprint pin, its release and commit time), the software-update channel,
+the appliance's `base_os_version` and screen footer, `nest-release.py` and the
+software-base tools. The appliance build stops when the pin's `release` is
+not the `lib.trivial.release` of its nixpkgs. The Nest's own
+`system.stateVersion` does not follow the pin.
+
+The pin of the earlier release goes into `previous`, one line per pin:
+
+```nix
+previous = [
+  { revision = "<40-hex>"; release = "26.05"; lastModified = <seconds>; }
+];
+```
+
+While it is listed:
+
+- an installed Nest keeps building Blueprint jobs at that pin: its
+  `config.toml` names the pin it was installed with, and a governed target
+  follows whichever pins the running release lists, current or `previous`;
+- `workstation_nixpkgs_commits` reports it, so Manage keeps the
+  organization's earlier Blueprints buildable until their software update
+  moves them;
+- detected commits of the earlier release stay buildable while a Blueprint
+  job uses one, but the channel check follows only the new release, and
+  another release's commit is never recorded;
+- the software-base tracker knows both releases' built-in bases
+  (`nixos-<release>-<YYYY-MM-DD of lastModified>`) and checks the current
+  release's channel.
+
+Remove the `previous` line once Manage no longer offers the earlier
+release (its support ended and no organization's released Blueprint is on
+it). Signed fixtures whose `nixpkgs_revision` is the earlier pin then need
+signing again.

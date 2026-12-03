@@ -412,7 +412,10 @@ pub(crate) fn verify_promoted_install_plan(
         || plan.session_id.is_nil()
         || plan.id.is_nil()
         || plan.base_os != "nixos"
-        || plan.base_os_version != "26.05"
+        // The release of the media it was installed from. Every start checks
+        // this plan again, also after the Nest updated to a later NixOS
+        // release, so any release name is valid here.
+        || !crate::appliance::release_v3::nixos_version(&plan.base_os_version)
         || plan.at_rest_protection != "none"
         || plan.plan_revision <= 0
         || plan.session_revision <= 0
@@ -527,7 +530,9 @@ fn verify_install_plan_inner(
         || plan.hardware_digest != expected_hardware_digest
         || plan.provisioning_public_key_fingerprint != expected_provisioning_fingerprint
         || plan.base_os != "nixos"
-        || plan.base_os_version != "26.05"
+        // Tiaris names the release of the media the plan is for (its
+        // template descriptor), whatever NixOS release Tiaris itself pins.
+        || plan.base_os_version != crate::release_pin::RELEASE_PIN.release
         || plan.at_rest_protection != "none"
         || plan.plan_revision <= 0
         || plan.session_revision <= 0
@@ -1241,7 +1246,7 @@ pub(crate) mod tests {
             "management_cidrs": [],
             "ssh_ca_public_keys": ["ssh-ed25519 AAAA qualification"],
             "base_os": "nixos",
-            "base_os_version": "26.05",
+            "base_os_version": crate::release_pin::RELEASE_PIN.release,
             "release_version": "1.2.3",
             "at_rest_protection": "none",
             "package_delivery": "system-closure-v1",
@@ -1618,6 +1623,26 @@ pub(crate) mod tests {
 
         assert!(plan.organization_slug.is_none());
         assert_eq!(signer, key.verifying_key());
+    }
+
+    #[test]
+    fn a_plan_names_its_medias_release_and_stays_valid_after_a_release_move() {
+        // Media refuses a plan for media of another NixOS release.
+        let (mut plan, envelope, inventory, key) = signed_plan_fixture();
+        plan["base_os_version"] = json!("99.11");
+        let plan = resign_plan(plan, "TIARIS-NEST-INSTALL-PLAN-V3", &key);
+        let error = verify_install_plan(plan.clone(), &key.verifying_key(), &envelope, &inventory)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not match this media"), "{error}");
+        // Every start checks the installed plan again: one made for media of
+        // an earlier release still holds after the Nest moved release.
+        let (promoted, _) = verify_promoted_install_plan(plan, &[key.verifying_key()]).unwrap();
+        assert_eq!(promoted.base_os_version, "99.11");
+        let (mut plan, _, _, key) = signed_plan_fixture();
+        plan["base_os_version"] = json!("unstable");
+        let plan = resign_plan(plan, "TIARIS-NEST-INSTALL-PLAN-V3", &key);
+        assert!(verify_promoted_install_plan(plan, &[key.verifying_key()]).is_err());
     }
 
     #[test]

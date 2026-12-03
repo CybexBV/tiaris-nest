@@ -896,9 +896,10 @@ def _inspect_installer_iso_template(
         envelope_validity = metadata.get(appliance_v3.TEMPLATE_ENVELOPE_VALIDITY)
         setup_claim = metadata.get(appliance_v3.TEMPLATE_SETUP_CLAIM)
     elif nixos:
-        # The current shared pin supplies this identity; verification below also
-        # binds the signed descriptor and companion system closure release.
-        os_version = base_os_version or "26.05"
+        # The signed descriptor or the current shared pin supplies this
+        # identity; verification below also binds the signed descriptor and
+        # companion system closure release.
+        os_version = base_os_version or _pinned_nixos_release()
         # Verification has no build metadata: the signed descriptor supplies
         # this bounded, signature-covered value, as it does the OS version.
         envelope_validity = envelope_max_validity_hours
@@ -1123,6 +1124,15 @@ def _appliance_release_inputs(
 
 
 SQLITE_MIGRATIONS_PIN = Path(__file__).resolve().parent.parent / "release" / "sqlite-migrations.sha256"
+NIXPKGS_PIN = Path(__file__).resolve().parent.parent / "release" / "nixpkgs.nix"
+
+
+def _pinned_nixos_release(path: Path = NIXPKGS_PIN) -> str:
+    """The NixOS release `release/nixpkgs.nix` declares, such as 26.05."""
+    found = re.findall(r'^  release = "([0-9]{2}\.(?:05|11))";$', path.read_text(encoding="utf-8"), re.M)
+    if len(found) != 1:
+        _fail("release/nixpkgs.nix must declare exactly one NixOS release")
+    return found[0]
 
 
 def _pinned_sqlite_migrations_sha256(path: Path = SQLITE_MIGRATIONS_PIN) -> str:
@@ -4220,6 +4230,7 @@ def _verify_command(arguments: argparse.Namespace) -> None:
         inspected = _inspect_installer_iso_template(
             inputs,
             version,
+            base_os_version=descriptor.get("base_os_version"),
             envelope_max_validity_hours=descriptor.get(appliance_v3.TEMPLATE_ENVELOPE_VALIDITY),
             setup_claim_protocol=descriptor.get(appliance_v3.TEMPLATE_SETUP_CLAIM),
         )

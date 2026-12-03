@@ -234,15 +234,16 @@ def build(args):
                 raise ValueError('installer exceeds the GitHub per-asset publication limit')
             if iso_size > ISO_SIZE_BUDGET_BYTES:
                 raise ValueError(f'setup ISO size ({iso_size} bytes) exceeds budget ({ISO_SIZE_BUDGET_BYTES} bytes)')
-            pin_revision = run('nix-instantiate', '--eval', '--strict', '--json', '--expr',
-                               '(import ' + str(REPO / 'release/nixpkgs.nix') + ').revision')
+            pin = json.loads(run('nix-instantiate', '--eval', '--strict', '--json', '--expr',
+                                 'let pin = import ' + str(REPO / 'release/nixpkgs.nix')
+                                 + '; in { inherit (pin) revision release; }'))
             metadata = dict(schema='tiaris.nest.installer-template-build.v3', version=version,
-                            architecture='x86_64-linux', base_os='nixos', base_os_version='26.05',
+                            architecture='x86_64-linux', base_os='nixos', base_os_version=pin['release'],
                             manage_origin=args.expected_manage_origin, package_delivery='system-closure-v1',
                             size_bytes=iso_size, template_sha256=sha256(iso),
                             personalization_offset=offset, personalization_size=8192,
                             placeholder_sha256=hashlib.sha256(bytes(8192)).hexdigest(),
-                            nixpkgs_revision=json.loads(pin_revision), provisioning_public_keys=keys,
+                            nixpkgs_revision=pin['revision'], provisioning_public_keys=keys,
                             envelope_max_validity_hours=int(run(
                                 bootstrap / 'bin/tiaris-nest-bootstrap',
                                 'envelope-max-validity-hours')),

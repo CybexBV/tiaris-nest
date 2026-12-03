@@ -31,6 +31,7 @@ pub(crate) mod public_status;
 pub mod pxe_discovery;
 pub mod readiness;
 pub(crate) mod redact;
+pub mod release_pin;
 pub(crate) mod release_transport;
 pub mod resources;
 pub mod routes;

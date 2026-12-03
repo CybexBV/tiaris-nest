@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Watch a NixOS channel and draft the next workstation software base.
 
-  software-base-tracker.py check --output-dir DIR [--channel nixos-26.05] \\
+  software-base-tracker.py check --output-dir DIR [--channel nixos-<release>] \\
       [--feed tiaris-software-bases.json] [--vulnix PATH]
 
 `check` reads the channel's current nixpkgs commit. When no known base
@@ -52,9 +52,11 @@ CHANNELS = "https://channels.nixos.org"
 CACHE = "https://cache.nixos.org"
 CHANNEL = re.compile(r"^nixos-([0-9]{2}\.(05|11))$")
 STORE_PATH = re.compile(r"^/nix/store/([0-9a-df-np-sv-z]{32})-[^/]+$")
-# Manage seeds this built-in base for the commit Nest was released with
-# (migrations/0264_software_bases.sql); the first new base supersedes it.
-BUILTIN_BASE = ("74cc63f702f7d60a557e152a57b40fb1fd0f72ac", "nixos-26.05-2026-07-08")
+# Manage seeds a built-in base for each pin Nest is released with
+# (migrations/0264_software_bases.sql for 26.05); the first new base of the
+# channel supersedes it. The pins and their base ids come from
+# release/nixpkgs.nix (`software-base.py` `release_pins`).
+RELEASE_PINS = base_tool.release_pins()
 # Workstation packages whose runtime closures stand for a Tiaris workstation:
 # the kernel, the desktops, the common apps and the system services. Advisories
 # found only in build tools are not on a workstation and are not counted.
@@ -132,7 +134,10 @@ def channel_commit(channel: str) -> str:
 
 def known_bases(feed: dict[str, Any] | None, channel: str) -> list[dict[str, Any]]:
     """Bases of `channel` that Manage already knows, oldest first."""
-    bases = [{"base_id": BUILTIN_BASE[1], "nixpkgs_commit": BUILTIN_BASE[0], "captured_at": ""}]
+    bases = [
+        {"base_id": pin["builtin_base_id"], "nixpkgs_commit": pin["revision"], "captured_at": ""}
+        for pin in RELEASE_PINS if pin["channel"] == channel
+    ]
     if feed is not None:
         if not isinstance(feed, dict) or feed.get("schema") != base_tool.FEED_SCHEMA:
             fail("the software base feed is invalid")
@@ -346,6 +351,8 @@ def check(arguments: argparse.Namespace) -> dict[str, Any]:
         fail("channel must look like nixos-26.05")
     feed = base_tool.load_json(arguments.feed, "the software base feed") if arguments.feed else None
     bases = known_bases(feed, arguments.channel)
+    if not bases:
+        fail(f"no pin of this Nest release is on {arguments.channel}")
     commit = channel_commit(arguments.channel)
     if commit in {base["nixpkgs_commit"] for base in bases}:
         return {"state": "current", "channel": arguments.channel, "nixpkgs_commit": commit}
@@ -396,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     checking = commands.add_parser("check")
-    checking.add_argument("--channel", default="nixos-26.05")
+    checking.add_argument("--channel", default=RELEASE_PINS[0]["channel"])
     checking.add_argument("--feed", type=Path, help="The published tiaris-software-bases.json")
     checking.add_argument("--vulnix", default="vulnix")
     checking.add_argument("--vulnix-cache-dir", type=Path)
