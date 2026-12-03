@@ -561,15 +561,27 @@ its rollback target; retained generations that cannot leave the boot menu
 first (`docs/sqlite-schema-evolution.md`). Releases before schema evolution
 keep requiring equal inventories.
 
-Fsync preparation intent before any profile/ESP mutation and set/verify persistent
-EFI `LoaderEntryDefault` to the exact source entry **before** the boot action.
-Create a normal next system profile generation and run its
-`switch-to-configuration boot`; verify the source EFI override remains authoritative
-despite the candidate default written to loader.conf. Preparation-only power-loss
-recovery restores source profile/default and cleans only the owned candidate.
+Boot entries are known by what they start (`version Generation N` and
+`options init=<toplevel>/init`), never by file name: NixOS up to 26.05 names them
+`nixos-generation-N.conf`, NixOS 26.11 `nixos-<SHA-256 of the contents>.conf`, and
+26.11's installer renames every entry it keeps at its first switch. A 26.05
+installer (after a rollback over that switch) leaves 26.11's names behind; entries
+of generations that are gone are removed under either name.
+
+Fsync preparation intent before any profile/ESP mutation, copy the source's entry
+to `loader/entries/tiaris-nest-source.conf` (a name no NixOS installer removes) and
+set/verify persistent EFI `LoaderEntryDefault` to that copy **before** the boot
+action. Create a normal next system profile generation and run its
+`switch-to-configuration boot`; then find and verify both entries by what they
+start, make the source's own entry the EFI default again and remove the copy, so
+the source stays the default despite the candidate default written to loader.conf
+and the renamed entries. Preparation-only power-loss recovery (possibly started
+from the copy) restores source profile/default and cleans only the owned candidate.
 Write the pending seal durably before `bootctl set-oneshot <candidate>`, verify
 both boot selections and reboot. Seal binds attempt/request/archive/source/
-release/toplevel and both exact profile and loader generation identities.
+release/toplevel and both exact profile and loader generation identities; the
+loader entry names it records are informative, every later step finds the entries
+again by generation and toplevel.
 
 Candidate commit requires `/run/current-system` equal to the sealed toplevel,
 correct release/store/state, required units, three fresh successful health probes
