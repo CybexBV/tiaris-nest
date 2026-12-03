@@ -231,12 +231,25 @@ def current():
             'loader_entry': boot_entry(generation, toplevel)['id']}
 
 
+def starts_live_generation(row):
+    """Whether an entry starts its generation's system, or one of that
+    system's specialisations."""
+    link = PROFILE.parent / ('system-' + row['generation'] + '-link')
+    if not link.is_symlink():
+        return False
+    system = link.resolve()
+    if str(system) == row['toplevel']:
+        return True
+    specialisations = system / 'specialisation'
+    return specialisations.is_dir() and any(str(path.resolve()) == row['toplevel'] for path in specialisations.iterdir())
+
+
 def drop_stale_entries():
     """Remove the boot entries of generations that are gone, whichever
     installer named them. A 26.05 installer never removes 26.11's names."""
     removed = False
     for row in boot_entries():
-        if row['id'] != SOURCE_COPY and not profile_generation(row['generation'], row['toplevel']):
+        if row['id'] != SOURCE_COPY and not starts_live_generation(row):
             row['path'].unlink(missing_ok=True)
             removed = True
     if removed:

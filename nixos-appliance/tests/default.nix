@@ -3,6 +3,7 @@
   assistTurn = import ./assist-turn-vm.nix { inherit nixpkgs; };
   console = import ./console-vm.nix { inherit nixpkgs; inherit (common) installerKiosk; };
   blueprintCachePolicy = import ./blueprint-cache-policy.nix { inherit nixpkgs pkgs; };
+  bootEntryNames = import ./boot-entry-names-vm.nix { inherit nixpkgs; };
   daemonPath = import ./daemon-path-vm.nix { inherit nixpkgs; };
   sshPolicy = import ./ssh-policy-vm.nix { inherit nixpkgs common; };
   firstBoot = import ./first-boot-vm.nix { inherit nixpkgs common; };

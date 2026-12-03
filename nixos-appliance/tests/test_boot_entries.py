@@ -445,6 +445,19 @@ class BootedEntry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not an appliance generation'):
             state.current()
 
+    def test_entries_of_a_live_generations_specialisation_stay(self):
+        specialisation = Path(self.new) / 'specialisation/exam'
+        specialisation.parent.mkdir()
+        specialisation.symlink_to(self.old)
+        body = f'version Generation 2 x\noptions init={self.old}/init\n'
+        for name in ('nixos-' + 'e' * 64 + '.conf', 'nixos-' + 'd' * 64 + '.conf'):
+            (self.machine.entries / name).write_text(body)
+        (self.machine.entries / ('nixos-' + 'd' * 64 + '.conf')).write_text(body.replace('Generation 2', 'Generation 7'))
+        with patch.object(state, 'sync_dir', lambda path: None):
+            state.drop_stale_entries()
+        self.assertTrue((self.machine.entries / ('nixos-' + 'e' * 64 + '.conf')).exists())
+        self.assertFalse((self.machine.entries / ('nixos-' + 'd' * 64 + '.conf')).exists())
+
     def test_boot_counters_are_not_part_of_an_entry_id(self):
         self.assertEqual(state.entry_id('nixos-' + 'a' * 64 + '+3.conf'), 'nixos-' + 'a' * 64 + '.conf')
         self.assertEqual(state.entry_id('nixos-' + 'a' * 64 + '+0-3.conf'), 'nixos-' + 'a' * 64 + '.conf')
