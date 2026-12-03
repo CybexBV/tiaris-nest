@@ -1265,10 +1265,12 @@ mod tests {
             },
             governed_blueprint_build_target(),
         ];
-        assert_eq!(
-            workstation_nixpkgs_commits(&config),
-            vec![RELEASE_NIXPKGS_REVISION.to_string()]
-        );
+        // Every pin of this release (with `previous` during a move), sorted.
+        let mut pins = crate::release_pin::release_pins()
+            .map(|pin| pin.commit.to_string())
+            .collect::<Vec<_>>();
+        pins.sort();
+        assert_eq!(workstation_nixpkgs_commits(&config), pins);
         config.build.targets.clear();
         assert!(workstation_nixpkgs_commits(&config).is_empty());
     }

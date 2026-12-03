@@ -569,9 +569,19 @@ async fn ready_commits_are_admitted_reported_and_kept_while_used() {
     }];
     config.paths.data_dir = data.to_path_buf();
     let state = AppState::new(config, pool.clone());
+    // The governed target builds every pin of this release (with `previous`
+    // during a NixOS release move); the list is sorted.
+    let with_pins = |ready: &[&str]| {
+        let mut commits = release_pin::release_pins()
+            .map(|pin| pin.commit.to_string())
+            .chain(ready.iter().map(|commit| commit.to_string()))
+            .collect::<Vec<_>>();
+        commits.sort();
+        commits
+    };
     assert_eq!(
         workstation_nixpkgs_commits(&state).await,
-        [COMMIT, RELEASE_PIN.commit]
+        with_pins(&[COMMIT])
     );
     // An older ready commit stays while a Blueprint job this Nest holds uses it.
     sqlx::query(
@@ -584,7 +594,7 @@ async fn ready_commits_are_admitted_reported_and_kept_while_used() {
     .unwrap();
     assert_eq!(
         workstation_nixpkgs_commits(&state).await,
-        [older_ready, COMMIT, RELEASE_PIN.commit]
+        with_pins(&[older_ready, COMMIT])
     );
     // The full list goes first with the ready commits still in use.
     assert_eq!(
