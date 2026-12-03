@@ -50,6 +50,9 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
     system.switch.enable = true;
     environment.systemPackages = [ pkgs.python3 ];
     environment.etc."boot-entry-test/variant".text = "base";
+    # A boot loader VM holds only its own closure.
+    environment.etc."boot-entry-test/runtime".source = runtime;
+    environment.etc."boot-entry-test/harness.py".source = ./boot-entry-harness.py;
     specialisation = lib.genAttrs [ "g2" "g3" "cross" "next" "back" ] (name: {
       inheritParentConfig = true;
       configuration = {
@@ -62,7 +65,7 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
   testScript = ''
     import json
 
-    harness_command = "TIARIS_RUNTIME=${runtime} ${pkgs.python3}/bin/python3 -B ${./boot-entry-harness.py}"
+    harness_command = "TIARIS_RUNTIME=/etc/boot-entry-test/runtime python3 -B /etc/boot-entry-test/harness.py"
 
     def harness(*arguments, ok=True):
         command = harness_command + " " + " ".join(arguments)
