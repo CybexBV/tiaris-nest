@@ -49,7 +49,7 @@ manage_source_url_template = "tarball+file:///usr/share/tiaris-nest/manage-sourc
 # artifact_type = "nixos_closure"
 # target = "blueprint"
 # system = "x86_64-linux"
-# flake = "github:NixOS/nixpkgs/74cc63f702f7d60a557e152a57b40fb1fd0f72ac"
+# flake = "github:NixOS/nixpkgs/ddb397fda8b255035d717e1d2b9170f57a8edfc7"
 # attr = "packages.x86_64-linux.desktop-experience"
 
 [cache]
