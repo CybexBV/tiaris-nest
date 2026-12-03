@@ -50,6 +50,12 @@ pub struct NixosRelease {
     pub minimum_state_schema: u32,
     pub rollback_compatible: bool,
     pub release_notes: String,
+    /// The oldest Nest release (stable `X.Y.Z`) whose update code may install
+    /// this release. Signed; absent in releases without a requirement, so
+    /// their signed bytes are unchanged. Development releases count by their
+    /// number: `0.2.205-dev.1` meets `0.2.205`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_source_release: Option<String>,
     pub signature: String,
 }
 
@@ -80,6 +86,12 @@ impl NixosRelease {
         let version = semver::Version::parse(&self.release_id)?;
         if version.to_string() != self.release_id {
             bail!("release ID is not canonical SemVer")
+        }
+        if let Some(minimum) = &self.minimum_source_release {
+            let minimum = stable_release(minimum)?;
+            if release_number(&version) <= minimum {
+                bail!("a release can only require an earlier release")
+            }
         }
         require_hex(&self.source_revision, 40)?;
         // Any nixpkgs revision: an update may bring a newer NixOS than the
@@ -130,6 +142,25 @@ impl NixosRelease {
         Ok(())
     }
 
+    /// Refuses this release on a Nest that runs `source` (a release ID) when
+    /// the release requires a newer one: only that one's update code survives
+    /// what installing this release does (such as the NixOS 26.11 boot entry
+    /// rename). Manage offers such a Nest the stepping-stone release first.
+    pub fn require_source(&self, source: &str) -> Result<()> {
+        let Some(minimum) = &self.minimum_source_release else {
+            return Ok(());
+        };
+        let source = semver::Version::parse(source)?;
+        if release_number(&source) < stable_release(minimum)? {
+            bail!(
+                "source_release_too_old: Nest release {} must first update to release {minimum} or later before it installs {}",
+                source,
+                self.release_id
+            )
+        }
+        Ok(())
+    }
+
     pub fn signature_message(&self) -> Result<Vec<u8>> {
         let mut unsigned = serde_json::to_value(self)?;
         unsigned
@@ -161,6 +192,19 @@ impl NixosRelease {
         self.verify(&key)?;
         Ok(key)
     }
+}
+
+/// A release requirement: canonical stable `X.Y.Z`.
+fn stable_release(value: &str) -> Result<(u64, u64, u64)> {
+    let version = semver::Version::parse(value)?;
+    if version.to_string() != value || !version.pre.is_empty() || !version.build.is_empty() {
+        bail!("minimum source release is not a stable X.Y.Z")
+    }
+    Ok(release_number(&version))
+}
+
+fn release_number(version: &semver::Version) -> (u64, u64, u64) {
+    (version.major, version.minor, version.patch)
 }
 
 pub fn load_public_key(path: &Path) -> Result<VerifyingKey> {
@@ -359,6 +403,41 @@ mod tests {
         value["expected_kernel"] = "legacy".into();
         assert!(serde_json::from_value::<ReleaseDescriptor>(value).is_err());
     }
+    #[test]
+    fn a_release_that_needs_newer_update_code_is_refused_by_an_older_nest() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../protocol/fixtures/nest-appliance-v3.json"
+        ))
+        .unwrap();
+        let mut release: NixosRelease =
+            serde_json::from_value(fixture["appliance_release"].clone()).unwrap();
+        // Without a requirement every source may install it.
+        release.require_source("0.0.1").unwrap();
+        release.minimum_source_release = Some("1.2.0".into());
+        release.validate().unwrap();
+        let refused = release.require_source("1.1.9").unwrap_err().to_string();
+        assert!(refused.starts_with("source_release_too_old:"), "{refused}");
+        // Development releases count by their number.
+        assert!(release.require_source("1.1.9-dev.4").is_err());
+        release.require_source("1.2.0-dev.1").unwrap();
+        release.require_source("1.2.0").unwrap();
+        release.require_source("1.2.2").unwrap();
+        // The requirement is signed: the fixture's signature no longer fits.
+        let key: [u8; 32] = canonical_base64(fixture["public_key"].as_str().unwrap(), 32)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(
+            release
+                .verify(&VerifyingKey::from_bytes(&key).unwrap())
+                .is_err()
+        );
+        for invalid in ["1.2.3", "1.3.0", "1.2.0-dev.1", "1.2", "v1.2.0"] {
+            release.minimum_source_release = Some(invalid.into());
+            assert!(release.validate().is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn strict_json_rejects_ambiguous_signatures() {
         assert!(strict_json(br#"{"a":1,"a":2}"#).is_err());

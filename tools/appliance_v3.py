@@ -25,6 +25,11 @@ VERSION = re.compile(
     r"(?:\.(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?"
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 )
+STABLE_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+# Optional and signed: the oldest Nest release (stable X.Y.Z) whose update
+# code may install this release. Manage offers an older Nest the release the
+# manifest names as its `stepping_stone` first (protocol/appliance-v3.md).
+MINIMUM_SOURCE_RELEASE = "minimum_source_release"
 ANCHORS = {"kernel", "linux-firmware", "nix", "tiaris-nest", "systemd-boot"}
 DESCRIPTOR_FIELDS = {
     "schema", "release_id", "source_revision", "base_os", "base_os_version",
@@ -134,8 +139,29 @@ def archive_name(version):
     return f"tiaris-nest-appliance-closure-{version}-x86_64-linux.tar.zst"
 
 
+def release_number(value):
+    """The X.Y.Z of a release ID: development releases count by their number."""
+    match = VERSION.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        fail("Nest release ID is not canonical SemVer")
+    return tuple(int(part) for part in match.groups()[:3])
+
+
+def stable_release(value, label):
+    if not isinstance(value, str) or STABLE_VERSION.fullmatch(value) is None:
+        fail(label + " is not a stable X.Y.Z")
+    return release_number(value)
+
+
+def meets_minimum_source(descriptor, source_release):
+    """Whether a Nest on `source_release` may install `descriptor` itself."""
+    minimum = descriptor.get(MINIMUM_SOURCE_RELEASE)
+    return minimum is None or release_number(source_release) >= stable_release(minimum, "minimum source release")
+
+
 def validate_descriptor(value, version=None, *, signed=True):
-    exact(value, DESCRIPTOR_FIELDS if signed else DESCRIPTOR_FIELDS - {"signature"},
+    optional = {MINIMUM_SOURCE_RELEASE} & set(value) if isinstance(value, dict) else set()
+    exact(value, (DESCRIPTOR_FIELDS if signed else DESCRIPTOR_FIELDS - {"signature"}) | optional,
           "NixOS appliance release")
     if (value["schema"] != SCHEMA or value["base_os"] != "nixos"
             or not isinstance(value["release_id"], str)
@@ -163,6 +189,10 @@ def validate_descriptor(value, version=None, *, signed=True):
     hex_value(closure["sha256"], 64, "NixOS closure digest")
     integer(closure["size_bytes"], 1, MAX_ARCHIVE_BYTES, "NixOS closure size")
     https_url(value["release_notes"], "NixOS release notes")
+    if MINIMUM_SOURCE_RELEASE in optional and (
+            stable_release(value[MINIMUM_SOURCE_RELEASE], "minimum source release")
+            >= release_number(value["release_id"])):
+        fail("a Nest release can only require an earlier release")
     if signed:
         base64_bytes(value["signature"], 64, "NixOS release signature")
     return value

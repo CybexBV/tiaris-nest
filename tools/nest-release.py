@@ -1135,6 +1135,30 @@ def _pinned_nixos_release(path: Path = NIXPKGS_PIN) -> str:
     return found[0]
 
 
+MINIMUM_SOURCE_RELEASE_SETTING = Path(__file__).resolve().parent.parent / "release" / "minimum-source-release"
+STEPPING_STONE_KEY = "stepping_stone"
+# A stepping stone may carry its own: a Nest that missed several moves goes
+# through each of them. More than this is a mistake, not a chain.
+STEPPING_STONE_MAX_DEPTH = 4
+
+
+def _minimum_source_release(path: Path = MINIMUM_SOURCE_RELEASE_SETTING) -> str | None:
+    """The oldest Nest release whose update code may install the releases
+    built from this checkout (`release/minimum-source-release`), or None."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        _fail(f"cannot read {path}")
+    values = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    if not values:
+        return None
+    if len(values) != 1 or appliance_v3.STABLE_VERSION.fullmatch(values[0]) is None:
+        _fail(f"{path} must hold one stable release X.Y.Z, or nothing")
+    return values[0]
+
+
 def _pinned_sqlite_migrations_sha256(path: Path = SQLITE_MIGRATIONS_PIN) -> str:
     """The inventory digest of the releases appliances update from."""
     try:
@@ -1245,6 +1269,9 @@ def _nixos_appliance_release_inputs(arguments, version, notes_url):
         "minimum_protocol": 4, "minimum_state_schema": 3, "rollback_compatible": True,
         "release_notes": notes_url,
     })
+    minimum_source_release = _minimum_source_release()
+    if minimum_source_release is not None:
+        descriptor[appliance_v3.MINIMUM_SOURCE_RELEASE] = minimum_source_release
     appliance_v3.validate_descriptor(descriptor, version, signed=False)
     if metadata["source_revision"] != getattr(arguments, "appliance_source_revision", None):
         _fail("NixOS closure Nest source revision differs from the explicit release input")
@@ -2526,6 +2553,20 @@ def _manifest_command(arguments: argparse.Namespace) -> None:
             usb_installer_image_signature
         ).decode("ascii")
         manifest[USB_INSTALLER_IMAGE_KEY] = usb_installer_image
+    minimum = (appliance_release or {}).get(appliance_v3.MINIMUM_SOURCE_RELEASE)
+    if minimum is not None:
+        previous = getattr(arguments, "previous_manifest", None)
+        if not previous:
+            _fail(f"release/minimum-source-release names {minimum}: --previous-manifest must name "
+                  "the newest published release, which the stepping stone comes from")
+        manifest[STEPPING_STONE_KEY] = _stepping_stone_for(_load_manifest(Path(previous)), minimum)
+    if appliance_release is not None and appliance_release.get("schema") == appliance_v3.SCHEMA:
+        # The stepping stone's own signatures, by this release key (and that
+        # a requirement does not go out without one).
+        _version, _identities, signed_messages = _release_manifest_artifact_identities(manifest)
+        _verify_signed_messages(public_der, signed_messages)
+    elif STEPPING_STONE_KEY in manifest:
+        _fail("only NixOS releases name a stepping stone")
     body = (json.dumps(manifest, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
     _atomic_write(output, body)
     print(f"wrote signed Nest release manifest: {output}")
@@ -2879,6 +2920,8 @@ def _verify_component_compatibility_command(arguments: argparse.Namespace) -> No
 
 def _release_manifest_artifact_identities(
     value: object,
+    *,
+    _depth: int = 0,
 ) -> tuple[str, dict[str, object], list[tuple[bytes, bytes]]]:
     if not isinstance(value, dict):
         _fail("release manifest must be a JSON object")
@@ -2896,7 +2939,7 @@ def _release_manifest_artifact_identities(
     }
     optional_fields = {"appliance_release_v1", "workstation_netboot"}
     if nixos:
-        optional_fields.add(USB_INSTALLER_IMAGE_KEY)
+        optional_fields.update({USB_INSTALLER_IMAGE_KEY, STEPPING_STONE_KEY})
     if not required_fields <= set(value) or not set(value) <= (
         required_fields | optional_fields
     ):
@@ -3268,6 +3311,9 @@ def _release_manifest_artifact_identities(
             signed_messages.append(
                 (stick_signature, _usb_installer_image_message(stick))
             )
+        signed_messages.extend(
+            _stepping_stone_messages(value, version, appliance, manage_origin, _depth)
+        )
     identities: dict[str, object] = {
         "nest_binary": {"url": artifact_url, "sha256": artifact_sha256},
         "appliance_iso_template": {
@@ -3280,6 +3326,61 @@ def _release_manifest_artifact_identities(
         "workstation_runtime": workstation_identity,
     }
     return version, identities, signed_messages
+
+
+def _stepping_stone_messages(
+    value: dict[str, Any],
+    version: str,
+    appliance: dict[str, Any],
+    manage_origin: object,
+    depth: int,
+) -> list[tuple[bytes, bytes]]:
+    """The signatures of the release a NixOS manifest names as its stepping
+    stone: the release Manage offers first to a Nest older than the signed
+    `minimum_source_release`. A requirement needs one; the stone is an earlier
+    published release of the same deployment that meets it."""
+    minimum = appliance.get(appliance_v3.MINIMUM_SOURCE_RELEASE)
+    if STEPPING_STONE_KEY not in value:
+        if minimum is not None:
+            _fail(f"Nest release {version} requires release {minimum} but names no stepping stone")
+        return []
+    if minimum is None:
+        _fail("a stepping stone needs the release's minimum source release")
+    if depth + 1 >= STEPPING_STONE_MAX_DEPTH:
+        _fail("stepping stones are nested too deeply")
+    stone_version, stone, messages = _release_manifest_artifact_identities(
+        value[STEPPING_STONE_KEY], _depth=depth + 1
+    )
+    if _compare_semver(stone_version, version) >= 0:
+        _fail(f"stepping stone {stone_version} is not older than Nest release {version}")
+    if not appliance_v3.meets_minimum_source(appliance, stone_version):
+        _fail(f"stepping stone {stone_version} is older than the required release {minimum}")
+    template = stone["appliance_iso_template"]
+    if (stone["appliance_package_snapshot"] is None or not isinstance(template, dict)
+            or template.get("manage_origin") != manage_origin):
+        _fail(f"stepping stone {stone_version} is not a NixOS release of the same Management origin")
+    return messages
+
+
+def _stepping_stone_for(previous: dict[str, Any], minimum: str) -> dict[str, Any]:
+    """The newest release a Nest older than `minimum` may install, starting
+    from the newest published one: that release, or, while it carries the same
+    requirement (or a later one), the stepping stone it names. It must itself
+    be `minimum` or later."""
+    stone: object = previous
+    for _ in range(STEPPING_STONE_MAX_DEPTH):
+        if not isinstance(stone, dict) or not isinstance(stone.get("version"), str):
+            break
+        appliance = stone.get("appliance_release_v1")
+        requires = appliance.get(appliance_v3.MINIMUM_SOURCE_RELEASE) if isinstance(appliance, dict) else None
+        if requires is not None and _compare_semver(requires, minimum) >= 0:
+            stone = stone.get(STEPPING_STONE_KEY)
+            continue
+        if _compare_semver(stone["version"].partition("-")[0], minimum) < 0:
+            _fail(f"the newest published release {stone['version']} is older than the required release "
+                  f"{minimum}: publish {minimum} first")
+        return stone
+    _fail(f"no published release meets the required release {minimum}")
 
 
 def _release_compatibility_unsigned_payload(
@@ -4510,6 +4611,13 @@ def _parser() -> argparse.ArgumentParser:
         "--provisioning-public-key",
         action="append",
         help="sorted standard-Base64 online provisioning Ed25519 public key; repeat for rotation overlap",
+    )
+    manifest.add_argument(
+        "--previous-manifest",
+        help=(
+            "manifest of the newest published release; while release/minimum-source-release "
+            "names a release, the stepping stone Manage offers older Nests first comes from it"
+        ),
     )
     manifest.add_argument(
         "--appliance-package-snapshot", "--appliance-system-closure",

@@ -44,5 +44,17 @@ only the ones it was built from. A V3 `run_now` binding contains `attempt_id`, `
 schemas. A protected committed network receipt preserves their exact signatures
 and hashes across reboot; only its derived runtime files may be repaired.
 
+A release may require newer update code than some Nests run: the optional signed
+`minimum_source_release` (stable `X.Y.Z`, below the release's own number) is the
+oldest release that may install it; a development release counts by its number.
+Its manifest then names the `stepping_stone`: the complete published manifest of
+an earlier release of the same key and Management origin that is `X.Y.Z` or
+later (it may carry its own requirement and stepping stone, at most four deep).
+Manage offers a Nest below the requirement the stepping stone instead, and a Nest
+refuses such a release itself before it downloads anything (`source_release_too_old`).
+Readers older than the field refuse a descriptor that carries it: the requirement
+must name a release that reads it. Releases without the field keep their signed
+bytes.
+
 See [release operations](../RELEASES.md) and
 [appliance implementation](../nixos-appliance/README.md).
