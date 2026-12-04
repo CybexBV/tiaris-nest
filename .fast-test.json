@@ -4,7 +4,8 @@
     {
       "name": "rust-fmt",
       "when": ["*.rs"],
-      "run": "cargo fmt --all --check"
+      "run": "cargo fmt --all --check",
+      "retry": false
     },
     {
       "name": "rust",
@@ -20,6 +21,7 @@
       "when": ["*.rs", "Cargo.toml", "Cargo.lock"],
       "where": "beast",
       "run": "rustup component add clippy >/dev/null 2>&1; cargo clippy --locked --all-targets --all-features -- -D warnings",
+      "retry": false,
       "timeout": 30
     },
     {
