@@ -5,6 +5,8 @@
   blueprintCachePolicy = import ./blueprint-cache-policy.nix { inherit nixpkgs pkgs; };
   # The VM stays on NixOS 26.05; `nixpkgs` (the pin) installs the crossing.
   bootEntryNames = import ./boot-entry-names-vm.nix { nixpkgsNext = nixpkgs; };
+  # A generation before R1 kept across the rename, with 0.2.205's start-up code.
+  preR1Generation = import ./pre-r1-generation-vm.nix { nixpkgsNext = nixpkgs; };
   daemonPath = import ./daemon-path-vm.nix { inherit nixpkgs; };
   sshPolicy = import ./ssh-policy-vm.nix { inherit nixpkgs common; };
   firstBoot = import ./first-boot-vm.nix { inherit nixpkgs common; };

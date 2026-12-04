@@ -805,7 +805,7 @@ class SchemaRehearsal(unittest.TestCase):
         stage = stage[stage.index('def prepare():'):]
         candidate_check = stage.index("'verify-appliance-database'")
         rehearsal = stage.index('rehearse_database(verified, cache) if schema_changes(verified)')
-        retirement = stage.index("retire_generations(prepared['retire_generations'])")
+        retirement = stage.index('retire_generations(retire)')
         prepare = stage.index('save(PREPARE, receipt)')
         self.assertLess(candidate_check, rehearsal)
         self.assertLess(rehearsal, retirement)
@@ -958,7 +958,7 @@ class ContactBeforeTheRestart(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             pending = Path(directory) / 'pending.json'
             for name, value in (('PENDING', pending), ('PREPARE', Path(directory) / 'prepare.json'),
-                                ('ROOTS', Path(directory)), ('current', lambda: source), ('load', lambda path, **kw: {}),
+                                ('ROOTS', Path(directory)), ('current', lambda: source), ('load', lambda path, **kw: {'generations': []}),
                                 ('generation_for', lambda toplevel: '2'), ('contact_fresh', lambda: next(contact)),
                                 ('pxe_active', lambda: pxe), ('retire_generations', record('retire_generations')),
                                 ('firmware_entry', lambda name: 'nixos-generation-2.conf' if name.endswith('OneShot') else source['loader_entry']),
