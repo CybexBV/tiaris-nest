@@ -185,6 +185,8 @@ async fn evaluate_at(fake: &FakeNix, pin: &ReleasePin, keep_root: bool) -> Resul
         nar_hash: NAR_HASH.to_string(),
     };
     let work = fake.root.join("evaluation");
+    // A fake checked twice starts from a clean work folder each time.
+    let _ = std::fs::remove_dir_all(&work);
     create_private_dir(&work).unwrap();
     let outcome = evaluate_commit_in(
         &fake.config,
