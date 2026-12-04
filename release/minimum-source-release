@@ -11,6 +11,7 @@
 # release that needs newer update code again. Details: RELEASES.md,
 # "Minimum source release".
 #
-# NixOS 26.11 (R2 and later): the first release that finds boot entries by
-# what they start (commit fabe5ce) and has this setting's code. Set it when
-# the first 26.11 release is cut.
+# NixOS 26.11 (R2 and later): 0.2.207 is R1, the first release that finds
+# boot entries by what they start (commit fabe5ce), has this setting's code
+# and is published (development 0.2.207-dev.1, tiaris 9fb3aeb40, 2026-12-04).
+0.2.207
