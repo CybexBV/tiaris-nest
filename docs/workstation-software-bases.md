@@ -170,6 +170,19 @@ Manage offers it as a software update.
   `target_not_allowed`. Every job may compile ("Nest only" delivery and its
   strict source check were removed on 20 November 2026); a build spec's
   `allow_source_builds` is accepted and ignored.
+- **A commit another Nest found ready.** A replacement Nest, or one that
+  joined later, has no record of the commits a school released Blueprints
+  on, and refuses their jobs. After such a refusal (and hourly, and when it
+  starts) it runs the check above for each refused Blueprint commit itself:
+  the commit must be on the channel of one of its release pins after that
+  pin (during a move also the earlier release's, `previous`), and the
+  evaluation against that pin must find it ready; `nix flake metadata`
+  records its narHash. The verdict is recorded and reported like any
+  detected commit's, so Tiaris builds again within minutes of a ready one
+  (its re-probe of `target_not_allowed`). The evaluation waits for a quiet
+  Nest or the night, as the channel check's; a commit no pin's channel has
+  is asked again a day later. Nothing Tiaris sends admits a commit: only
+  this check does.
 
 Why the rule changed: until 20 November 2026 the check ran the strict
 source classifier of "Nest only" delivery, which admitted local work only by
@@ -375,7 +388,9 @@ While it is listed:
   moves them;
 - detected commits of the earlier release stay buildable while a Blueprint
   job uses one, but the channel check follows only the new release, and
-  another release's commit is never recorded;
+  another release's commit is never recorded; a refused Blueprint commit of
+  the earlier release is checked against its pin (see "A commit another Nest
+  found ready"), so a replacement Nest builds the Blueprints released on it;
 - the software-base tracker knows both releases' built-in bases
   (`nixos-<release>-<YYYY-MM-DD of lastModified>`) and checks the current
   release's channel.

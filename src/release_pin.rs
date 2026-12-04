@@ -6,7 +6,8 @@
 //! During a move, `previous` names the pin of the earlier release: Tiaris
 //! still has Blueprints released on it until their software update moves
 //! them, so this Nest keeps building and reporting it. Detected commits of
-//! the earlier release stay buildable while a Blueprint job uses them
+//! the earlier release stay buildable while a Blueprint job uses them, and a
+//! replacement Nest checks a refused one against this pin
 //! (`software_updates`); the channel check follows only this release.
 
 /// One nixpkgs pin.
