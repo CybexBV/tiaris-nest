@@ -7,15 +7,19 @@ to do with booting is stood in for: the signed bundle and its store import,
 Tiaris contact, the health checks, the release inputs and the status
 directory's owner. The test script restarts the machine itself.
 
-    harness.py init | arm TOPLEVEL [--cut-after-installer] | commit [--unhealthy] | recover | state
+    harness.py init | arm TOPLEVEL [--cut-after-installer] | commit [--unhealthy] | recover | state | forget N
 
 `--release ID` names the release being installed (init, arm, commit;
-default 0.2.300). `--older` runs arm and commit as the update code of
-0.2.213 and older: it keeps every retained generation, whatever its release.
+default 0.2.300). `--older` runs arm, commit and recover as the update code
+of 0.2.213 and older: it keeps every retained generation, whatever its
+release, and never sweeps. `--fail-retire` fails every profile generation
+deletion; `--cut-retire` cuts the power right after the first one. `forget N`
+drops generation N's record, as older code's cut-off cleanup could.
 """
 import contextlib
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import uuid
@@ -34,7 +38,7 @@ class PowerCut(BaseException):
     """No handler of the update code runs after this."""
 
 
-def setup(cut_after_installer=False, unhealthy=False, older=False):
+def setup(cut_after_installer=False, unhealthy=False, older=False, fail_retire=False, cut_retire=False):
     for name in ('control', 'status', 'roots'):
         (ROOT / name).mkdir(parents=True, exist_ok=True)
     state.STATUS = update.STATUS = ROOT / 'status'
@@ -57,8 +61,11 @@ def setup(cut_after_installer=False, unhealthy=False, older=False):
         if str(command[0]) == 'systemctl':
             print('HARNESS restart requested', flush=True)
             return ''
+        deletion = '--delete-generations' in [str(part) for part in command]
+        if fail_retire and deletion:
+            raise subprocess.CalledProcessError(1, [str(part) for part in command])
         result = real_run(*command, **kwargs)
-        if cut_after_installer and str(command[0]).endswith('/bin/switch-to-configuration'):
+        if (cut_after_installer and str(command[0]).endswith('/bin/switch-to-configuration')) or (cut_retire and deletion):
             os.sync()
             raise PowerCut()
         return result
@@ -72,6 +79,7 @@ def setup(cut_after_installer=False, unhealthy=False, older=False):
     update.maintenance_lock = contextlib.nullcontext
     if older:
         update.reads_entry_names = lambda row: True
+        update.sweep_stranded = lambda: None
     if unhealthy:
         def fail_health(pxe_required):
             raise RuntimeError('candidate health deadline expired')
@@ -113,7 +121,7 @@ def main():
     if '--release' in arguments:
         RELEASE['release_id'] = arguments[arguments.index('--release') + 1]
     setup(cut_after_installer='--cut-after-installer' in arguments, unhealthy='--unhealthy' in arguments,
-          older='--older' in arguments)
+          older='--older' in arguments, fail_retire='--fail-retire' in arguments, cut_retire='--cut-retire' in arguments)
     if command == 'init':
         booted = state.current()
         state.save(update.INSTALLED, {'schema': 'tiaris.nest.installed-appliance.v3', 'release': RELEASE,
@@ -130,6 +138,10 @@ def main():
         update.commit()
     elif command == 'recover':
         update.recover_boot()
+    elif command == 'forget':
+        known = state.load(update.KNOWN)
+        state.save(update.KNOWN, {**known, 'generations': [row for row in known['generations']
+                                                           if row['system_generation'] != arguments[0]]})
     elif command != 'state':
         raise SystemExit('unknown command ' + command)
     print('HARNESS_STATE ' + json.dumps(report(), sort_keys=True), flush=True)

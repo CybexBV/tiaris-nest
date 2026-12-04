@@ -645,10 +645,13 @@ class Recovery(unittest.TestCase):
         self.enterContext(patch.object(update, 'boot_entry', lambda generation, toplevel: {'id': 'entry-' + generation + toplevel}))
         self.enterContext(patch.object(update, 'terminal_matches', return_value=False))
         self.enterContext(patch.object(update, 'ROOTS', self.directory / 'roots'))
+        # Retirement has its own tests (test_boot_entries.py); every start sweeps.
+        self.sweeps = self.enterContext(patch.object(update, 'sweep_stranded'))
 
     def test_source_fallback_restores_receipt_and_known_history(self):
         self.paths['PENDING'].write_bytes(state.canonical(self.receipt))
         update.recover_boot()
+        self.sweeps.assert_called_once_with()
         self.assertEqual(json.loads(self.paths['INSTALLED'].read_text()), self.receipt['source_installed'])
         self.assertEqual(json.loads(self.paths['KNOWN'].read_text()), self.receipt['source_known_good'])
         self.assertFalse(self.paths['PENDING'].exists())
@@ -961,6 +964,7 @@ class ContactBeforeTheRestart(unittest.TestCase):
                                 ('ROOTS', Path(directory)), ('current', lambda: source), ('load', lambda path, **kw: {'generations': []}),
                                 ('generation_for', lambda toplevel: '2'), ('contact_fresh', lambda: next(contact)),
                                 ('pxe_active', lambda: pxe), ('retire_generations', record('retire_generations')),
+                                ('stranded', lambda protect: []), ('protected_generations', lambda: {'1'}),
                                 ('firmware_entry', lambda name: 'nixos-generation-2.conf' if name.endswith('OneShot') else source['loader_entry']),
                                 ('save', lambda path, value: path.write_text(json.dumps(value))),
                                 ('remove', lambda path: calls.append(('remove', path.name))),

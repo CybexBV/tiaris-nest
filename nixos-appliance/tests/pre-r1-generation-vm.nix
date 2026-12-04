@@ -14,6 +14,12 @@
 # starts. boot-entry-harness.py runs the update code, pre-r1-start.py the
 # start-up step of 0.2.205.
 #
+# Retirement is made hard on purpose: generation 1 has lost its record (as
+# older code's cut-off cleanup could leave it), so only the release its
+# system installs says what it is; the candidate's first start fails to
+# delete it, and the commit's retirement is cut off by a power cut. The next
+# start finishes it.
+#
 #   nix-build nixos-appliance/tests/pre-r1-generation-vm.nix -A driver
 { nixpkgs ? builtins.fetchTarball {
     url = "https://github.com/NixOS/nixpkgs/archive/74cc63f702f7d60a557e152a57b40fb1fd0f72ac.tar.gz";
@@ -27,6 +33,11 @@ assert builtins.hashFile "sha256" ./pre-r1-runtime/appliance_state.py
 assert builtins.hashFile "sha256" ./pre-r1-runtime/generation_update.py
   == "20f390f6857616b0cf2db149ad13b2b9d4e0f582274709411030a6a05f3124e2";
 let
+  # What module.nix's activation installs as the system's release.
+  releaseOf = pkgs: release: ''
+    install -d -m0755 /usr/share/tiaris-nest
+    install -m0444 ${pkgs.writeText "nest-system-inputs.json" (builtins.toJSON { schema = "tiaris.nest.system-inputs.v3"; release_id = release; })} /usr/share/tiaris-nest/appliance-release.json
+  '';
   loader = {
     boot.loader.systemd-boot.enable = true;
     boot.loader.systemd-boot.configurationLimit = 4; # as system.nix
@@ -49,7 +60,7 @@ let
 in
 import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
   name = "tiaris-nest-pre-r1-generation";
-  nodes.machine = { lib, ... }: {
+  nodes.machine = { lib, pkgs, ... }: {
     imports = [ loader ];
     system.stateVersion = "26.05";
     virtualisation.useBootLoader = true;
@@ -58,6 +69,7 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
     system.switch.enable = true;
     environment.systemPackages = [ pkgs.python3 ];
     environment.etc."boot-entry-test/variant".text = "base";
+    system.activationScripts.tiaris-nest-release = releaseOf pkgs "0.2.205";
     environment.etc."boot-entry-test/runtime".source = ../runtime;
     environment.etc."boot-entry-test/harness.py".source = ./boot-entry-harness.py;
     environment.etc."boot-entry-test/pre-r1-runtime".source = ./pre-r1-runtime;
@@ -66,6 +78,7 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
       inheritParentConfig = true;
       configuration = {
         environment.etc."boot-entry-test/variant".text = lib.mkForce name;
+        system.activationScripts.tiaris-nest-release = lib.mkForce (releaseOf pkgs ({ r1 = "0.2.211"; cross = "0.2.213"; }.${name}));
         system.build.installBootLoader = lib.mkIf (name == "cross") (lib.mkForce installer2611);
       };
     });
@@ -144,15 +157,41 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
         # The next start is the source's again: the candidate never ran.
         restart()
         assert variant() == "r1", variant()
-        recovered = harness("recover")
+        recovered = harness("recover", "--older")
         assert recovered["status"][:2] == ["rolled_back", "boot_fallback"], recovered
         assert recovered["known"] == ["2", "1"], recovered
 
-    with subtest("the crossing commits with this release's code, and 0.2.205 leaves the boot menu"):
+    with subtest("0.2.205 loses its record; its system still says what it is"):
+        forgotten = harness("forget", "1")
+        assert forgotten["known"] == ["2"], forgotten
+        assert forgotten["generations"] == [1, 2], forgotten
+
+    with subtest("R1 arms the crossing again; the candidate's first start cannot delete 0.2.205 yet"):
         harness("arm", systems["cross"], "--release", "0.2.213", "--older")
         restart()
         assert variant() == "cross", variant()
-        committed = harness("commit", "--release", "0.2.213")
+        # A failure here must not stop the start: the Nest's services wait for it.
+        output = machine.succeed(harness_command + " recover --release 0.2.213 --fail-retire 2>&1")
+        print(output)
+        assert "Retiring generations that cannot start waits for the next start" in output, output
+        started = harness("state")
+        assert started["status"][:2] == ["health_checking", "booted_candidate"], started
+        assert started["generations"] == [1, 2, 3], started
+
+    with subtest("the commit's retirement is cut off after the profile generation went"):
+        status, output = machine.execute(harness_command + " commit --release 0.2.213 --cut-retire 2>&1")
+        print(output)
+        assert status != 0 and "PowerCut" in output, output
+        cut = harness("state")
+        assert cut["status"][:2] == ["succeeded", "committed"], cut
+        assert cut["generations"] == [2, 3], cut
+        # The renamed entry of generation 1 is still on the ESP.
+        assert "1" in [row[1] for row in cut["entries"]], cut
+
+    with subtest("the next start finishes it, and 0.2.205 leaves the boot menu"):
+        restart()
+        assert variant() == "cross", variant()
+        committed = harness("recover", "--release", "0.2.213")
         assert committed["status"][:2] == ["succeeded", "committed"], committed
         assert committed["known"] == ["3", "2"], committed
         assert committed["generations"] == [2, 3], committed

@@ -407,6 +407,73 @@ async fn a_replacement_nest_checks_the_commits_it_refused_itself() {
     assert_eq!(checked[3].1.as_ref().unwrap().nar_hash, NAR_HASH);
 }
 
+#[tokio::test]
+async fn settled_refusals_never_hide_an_older_one_that_needs_a_check() {
+    // A replacement Nest refused nine commits; it settled the eight latest
+    // (and many more after them), never the oldest. Every round must still
+    // reach the oldest, and a round checks at most eight.
+    let stores = stores("refused-many").await;
+    let (pool, data) = (&stores.pool, stores.data.as_path());
+    let commit = |n: usize| format!("{n:040x}");
+    let oldest = commit(1);
+    finished_job(pool, &oldest, true, "target_not_allowed").await;
+    for n in 2..=2 + REFUSED_COMMITS_PAGE as usize + 8 {
+        let settled = commit(n);
+        let outcome = if n % 2 == 0 {
+            ready_outcome()
+        } else {
+            blocked_outcome()
+        };
+        store_detected(
+            pool,
+            data,
+            &settled,
+            &release_pin::channel(),
+            &metadata(1_793_294_725),
+            &outcome,
+        )
+        .await
+        .unwrap();
+        finished_job(pool, &settled, true, "target_not_allowed").await;
+    }
+    let mut config = AppConfig::default();
+    config.build.targets = vec![crate::config::governed_blueprint_build_target()];
+    config.paths.data_dir = data.to_path_buf();
+    let state = AppState::new(config, pool.clone());
+    let checked = commits_to_recover(&state, &HashMap::new(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        checked
+            .iter()
+            .map(|(commit, _)| commit.as_str())
+            .collect::<Vec<_>>(),
+        [oldest.as_str()]
+    );
+    assert!(checked[0].1.is_none());
+
+    // Ten that need a check: the eight most recently refused are this round's.
+    let unsettled = (100..110).map(commit).collect::<Vec<_>>();
+    for refused in &unsettled {
+        finished_job(pool, refused, true, "target_not_allowed").await;
+    }
+    let checked = commits_to_recover(&state, &HashMap::new(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        checked
+            .iter()
+            .map(|(commit, _)| commit.clone())
+            .collect::<Vec<_>>(),
+        unsettled
+            .iter()
+            .rev()
+            .take(MAX_REFUSED_COMMITS)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn flake_metadata_must_name_the_commit_and_its_recorded_nar_hash() {
     let metadata = json!({

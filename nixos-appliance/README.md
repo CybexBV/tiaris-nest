@@ -578,11 +578,18 @@ of generations that are gone are removed under either name. Releases before R1
 start-up checks fail and the Nest service, web server and SSH never start. So a
 retained generation of such a release leaves the boot menu, as a release whose
 database is incompatible does: when an update is armed, before the installer
-runs, and again when an update commits, for one that older update code armed
-(0.2.205 -> 0.2.211 -> 0.2.213 kept all three). The source, R1 or later
-(`release/minimum-source-release`), stays the way back. Nothing picks a retained
-generation by itself: the EFI default is always the running or committed
-generation, and a rollback goes to the update's source.
+runs; at every start, the candidate's first one too, for one that older update
+code armed (0.2.205 -> 0.2.211 -> 0.2.213 kept all three); and after every
+commit. Each pass deletes the profile generation and its entries before the
+record, so a power cut or a failed deletion leaves the record for the next pass,
+and a generation without a record is known by the release its system's
+activation installs (`/usr/share/tiaris-nest/appliance-release.json`); entries of
+generations that are gone go as well. A failed pass at start never stops the
+Nest's services. The running, committed, source and candidate generations are
+never retired; the source, R1 or later (`release/minimum-source-release`), stays
+the way back. Nothing picks a retained generation by itself: the EFI default is
+always the running or committed generation, and a rollback goes to the update's
+source.
 
 Fsync preparation intent before any profile/ESP mutation, copy the source's entry
 to `loader/entries/tiaris-nest-source.conf` (a name no NixOS installer removes) and
