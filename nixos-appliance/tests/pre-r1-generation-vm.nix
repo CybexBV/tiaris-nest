@@ -158,8 +158,10 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
         assert committed["generations"] == [2, 3], committed
         assert sorted(row[1] for row in committed["entries"]) == ["2", "3"], committed
         assert len(committed["files"]) == 2, committed
+        # The entry files bootctl finds on the ESP ("loader" rows are what the
+        # firmware listed when this boot started).
         listed = json.loads(machine.succeed("bootctl --json=short list"))
-        assert sorted(item["id"] for item in listed if item["id"].startswith("nixos-")) == sorted(committed["files"]), listed
+        assert sorted(item["id"] for item in listed if item.get("type") == "type1") == sorted(committed["files"]), listed
 
     with subtest("the way back to R1 starts under its new name"):
         r1 = entry_of(committed, "2", systems["r1"])
