@@ -386,11 +386,12 @@ async fn a_replacement_nest_checks_the_commits_it_refused_itself() {
     config.paths.data_dir = data.to_path_buf();
     let state = AppState::new(config, pool.clone());
     let now = Utc::now();
-    let looked_at = HashMap::from([
-        (unrecoverable.clone(), now - chrono::Duration::hours(1)),
-        (retry.clone(), now - chrono::Duration::hours(25)),
+    // On no pin's channel an hour ago (deferred for a day); a day ago.
+    let deferred = HashMap::from([
+        (unrecoverable.clone(), now + chrono::Duration::hours(23)),
+        (retry.clone(), now - chrono::Duration::hours(1)),
     ]);
-    let checked = commits_to_recover(&state, &looked_at, now).await.unwrap();
+    let checked = commits_to_recover(&state, &deferred, now).await.unwrap();
     assert_eq!(
         checked
             .iter()
@@ -472,6 +473,111 @@ async fn settled_refusals_never_hide_an_older_one_that_needs_a_check() {
             .cloned()
             .collect::<Vec<_>>()
     );
+}
+
+#[tokio::test]
+async fn a_refusal_between_pages_never_moves_a_commit_out_of_the_round() {
+    // The only commit that needs a check is the oldest refusal, on the second
+    // page. While the round reads the first page, it is refused again.
+    let stores = stores("refused-moving").await;
+    let pool = &stores.pool;
+    let commit = |n: usize| format!("{n:040x}");
+    let oldest = commit(1);
+    finished_job(pool, &oldest, true, "target_not_allowed").await;
+    for n in 2..=2 + REFUSED_COMMITS_PAGE as usize {
+        finished_job(pool, &commit(n), true, "target_not_allowed").await;
+    }
+    let snapshot = refusals_snapshot(pool).await.unwrap().unwrap();
+    let first = refused_commits(pool, snapshot, snapshot + 1).await.unwrap();
+    assert_eq!(first.len(), REFUSED_COMMITS_PAGE as usize);
+    assert!(first.iter().all(|(_, refused)| *refused != oldest));
+    finished_job(pool, &oldest, true, "target_not_allowed").await;
+    finished_job(pool, &commit(500), true, "target_not_allowed").await;
+    let second = refused_commits(pool, snapshot, first.last().unwrap().0)
+        .await
+        .unwrap();
+    assert_eq!(
+        second
+            .iter()
+            .map(|(_, refused)| refused.as_str())
+            .collect::<Vec<_>>(),
+        [commit(2).as_str(), oldest.as_str()]
+    );
+    // The next round sees the new refusals first.
+    let snapshot = refusals_snapshot(pool).await.unwrap().unwrap();
+    let next = refused_commits(pool, snapshot, snapshot + 1).await.unwrap();
+    assert_eq!(next[0].1, commit(500));
+    assert_eq!(next[1].1, oldest);
+}
+
+#[tokio::test]
+async fn commits_whose_check_keeps_failing_never_take_every_place() {
+    // Nine refused commits need a check; the checks of the eight latest
+    // fail every time (GitHub does not answer for them).
+    let stores = stores("refused-failing").await;
+    let (pool, data) = (&stores.pool, stores.data.as_path());
+    let commit = |n: usize| format!("{n:040x}");
+    let oldest = commit(1);
+    finished_job(pool, &oldest, true, "target_not_allowed").await;
+    let failing = (2..=9).map(commit).collect::<Vec<_>>();
+    for refused in &failing {
+        finished_job(pool, refused, true, "target_not_allowed").await;
+    }
+    let mut config = AppConfig::default();
+    config.build.targets = vec![crate::config::governed_blueprint_build_target()];
+    config.paths.data_dir = data.to_path_buf();
+    let state = AppState::new(config, pool.clone());
+    let listed = |checked: Vec<(String, Option<DetectedRow>)>| {
+        checked
+            .into_iter()
+            .map(|(commit, _)| commit)
+            .collect::<Vec<_>>()
+    };
+    let start = Utc::now();
+    let mut deferred = Deferred::default();
+    let first = listed(
+        commits_to_recover(&state, &deferred.until, start)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(first, failing.iter().rev().cloned().collect::<Vec<_>>());
+    for refused in first {
+        deferred.failed(refused, start);
+    }
+    // The next round, an hour later, reaches the oldest.
+    let later = start + chrono::Duration::hours(1);
+    deferred.forget_expired(later);
+    assert_eq!(
+        listed(
+            commits_to_recover(&state, &deferred.until, later)
+                .await
+                .unwrap()
+        ),
+        [oldest.clone()]
+    );
+    // Their wait doubles with each failure in a row, up to a day.
+    for wait in [2, 4, 8, 16, 24, 24] {
+        let until = deferred.until[&failing[0]];
+        assert_eq!(until - start, chrono::Duration::hours(wait), "{wait}");
+        deferred.failed(failing[0].clone(), start);
+    }
+    // A check that finishes ends the wait at once.
+    deferred.checked(&failing[0]);
+    assert!(!deferred.until.contains_key(&failing[0]));
+    assert!(!deferred.failures.contains_key(&failing[0]));
+    // A streak ends a day after its last wait ran out (its second: 4 hours).
+    deferred.failed(failing[1].clone(), start);
+    deferred.forget_expired(start + chrono::Duration::hours(27));
+    assert_eq!(deferred.failures.get(&failing[1]), Some(&2));
+    deferred.forget_expired(start + chrono::Duration::hours(29));
+    assert!(!deferred.failures.contains_key(&failing[1]));
+    // On no pin's channel: a day.
+    deferred.unrecoverable(failing[2].clone(), start);
+    assert_eq!(
+        deferred.until[&failing[2]] - start,
+        chrono::Duration::hours(24)
+    );
+    assert!(!deferred.failures.contains_key(&failing[2]));
 }
 
 #[test]

@@ -663,6 +663,51 @@ const RECOVERY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MAX_REFUSED_COMMITS: usize = 8;
 /// Refused commits read from the database at a time while looking for those.
 const REFUSED_COMMITS_PAGE: i64 = 32;
+/// How long a refused commit whose check failed (GitHub or the download did
+/// not answer) waits before the next try: two rounds, doubled at each
+/// further failure up to a day. Commits that keep failing never hold the
+/// round's places from the others.
+const FAILED_CHECK_BACKOFF: chrono::Duration = chrono::Duration::hours(2);
+
+/// Refused commits not to check again before a time: those on no pin's
+/// channel (for `RETRY_INTERVAL`), and those whose check failed (for a
+/// backoff that grows with each failure in a row).
+#[derive(Default)]
+struct Deferred {
+    until: HashMap<String, DateTime<Utc>>,
+    failures: HashMap<String, u32>,
+}
+
+impl Deferred {
+    fn forget_expired(&mut self, now: DateTime<Utc>) {
+        // A failure streak ends a day after its last wait ran out.
+        let failures = &self.failures;
+        self.until.retain(|commit, until| {
+            now < *until || (failures.contains_key(commit) && now - *until < RETRY_INTERVAL)
+        });
+        let until = &self.until;
+        self.failures.retain(|commit, _| until.contains_key(commit));
+    }
+
+    fn unrecoverable(&mut self, commit: String, now: DateTime<Utc>) {
+        self.failures.remove(&commit);
+        self.until.insert(commit, now + RETRY_INTERVAL);
+    }
+
+    fn failed(&mut self, commit: String, now: DateTime<Utc>) {
+        let failures = self.failures.entry(commit.clone()).or_insert(0);
+        *failures = failures.saturating_add(1);
+        let backoff = (0..*failures - 1).fold(FAILED_CHECK_BACKOFF, |wait, _| {
+            (wait * 2).min(RETRY_INTERVAL)
+        });
+        self.until.insert(commit, now + backoff);
+    }
+
+    fn checked(&mut self, commit: &str) {
+        self.failures.remove(commit);
+        self.until.remove(commit);
+    }
+}
 
 /// A Blueprint job was refused at a commit this Nest neither pins nor found
 /// ready (`target_not_allowed`): look whether this Nest approves it itself.
@@ -675,12 +720,9 @@ pub(crate) fn commit_refused() {
 /// channel check's does; Manage tries its build again once this Nest reports
 /// it ready.
 async fn recover(state: AppState) {
-    // Commits no pin's channel has: asked again a day later at the earliest.
-    let mut unrecoverable = HashMap::new();
+    let mut deferred = Deferred::default();
     loop {
-        let waiting = match recover_refused_commits(&state, local_timezone(), &mut unrecoverable)
-            .await
-        {
+        let waiting = match recover_refused_commits(&state, local_timezone(), &mut deferred).await {
             Ok(checked) => matches!(checked, Checked::Waiting),
             Err(error) => {
                 warn!(error = %format!("{error:#}"), "could not check the commits of refused Blueprint builds");
@@ -699,50 +741,69 @@ async fn recover(state: AppState) {
     }
 }
 
+/// The newest refusal a round looks at: refusals after it wait for the
+/// next round, which every refusal starts (`commit_refused`).
+async fn refusals_snapshot(db: &SqlitePool) -> Result<Option<i64>> {
+    Ok(
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(id) FROM nest_build_jobs")
+            .fetch_one(db)
+            .await?,
+    )
+}
+
 /// One page of the commits of Blueprint jobs this Nest refused as not
-/// allowed, the most recently refused first.
-async fn refused_commits(db: &SqlitePool, offset: i64) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar::<_, String>(
-        "SELECT json_extract(build_spec, '$.nixpkgs_commit') AS commit_rev FROM nest_build_jobs
-         WHERE json_valid(build_spec) AND json_valid(cache_metadata)
+/// allowed, the most recently refused first, each with its latest refusal:
+/// of the refusals up to `snapshot`, those whose latest is before `before`.
+/// A refusal after the snapshot cannot move a commit across the pages, so
+/// every commit refused by then is read once in a round.
+async fn refused_commits(
+    db: &SqlitePool,
+    snapshot: i64,
+    before: i64,
+) -> Result<Vec<(i64, String)>> {
+    Ok(sqlx::query_as::<_, (i64, String)>(
+        "SELECT MAX(id) AS latest, json_extract(build_spec, '$.nixpkgs_commit') AS commit_rev
+         FROM nest_build_jobs
+         WHERE id <= ? AND json_valid(build_spec) AND json_valid(cache_metadata)
            AND json_type(build_spec, '$.nixpkgs_commit') = 'text'
            AND json_type(build_spec, '$.build_input') = 'object'
            AND json_extract(cache_metadata, '$.error_kind') = 'target_not_allowed'
          GROUP BY commit_rev
-         ORDER BY MAX(id) DESC, commit_rev
-         LIMIT ? OFFSET ?",
+         HAVING MAX(id) < ?
+         ORDER BY latest DESC
+         LIMIT ?",
     )
+    .bind(snapshot)
+    .bind(before)
     .bind(REFUSED_COMMITS_PAGE)
-    .bind(offset)
     .fetch_all(db)
     .await?)
 }
 
 /// The refused commits to check, at most `MAX_REFUSED_COMMITS`: not a pin,
 /// with no verdict of this Nest that stands (`needs_evaluation`), and not
-/// found on any pin's channel in the last day. The verdicts live outside the
-/// database, so the refusals are read page by page until enough need a
-/// check: commits already settled never hide an older one that does not.
+/// deferred (`Deferred`). The verdicts live outside the database, so the
+/// refusals are read page by page until enough need a check: commits
+/// already settled never hide an older one that does not.
 async fn commits_to_recover(
     state: &AppState,
-    unrecoverable: &HashMap<String, DateTime<Utc>>,
+    deferred: &HashMap<String, DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<Vec<(String, Option<DetectedRow>)>> {
     let pins = crate::config::workstation_nixpkgs_commits(&state.config);
     let mut commits = Vec::new();
-    let mut offset = 0;
+    let Some(snapshot) = refusals_snapshot(&state.db).await? else {
+        return Ok(commits);
+    };
+    let mut before = snapshot.saturating_add(1);
     loop {
-        let page = refused_commits(&state.db, offset).await?;
+        let page = refused_commits(&state.db, snapshot, before).await?;
         let last_page = page.len() < REFUSED_COMMITS_PAGE as usize;
-        offset += REFUSED_COMMITS_PAGE;
-        for commit in page {
-            // A refusal between two pages may show a commit twice.
+        for (latest, commit) in page {
+            before = latest;
             if !valid_commit(&commit)
                 || pins.contains(&commit)
-                || commits.iter().any(|(listed, _)| *listed == commit)
-                || unrecoverable
-                    .get(&commit)
-                    .is_some_and(|at| now - *at < RETRY_INTERVAL)
+                || deferred.get(&commit).is_some_and(|until| now < *until)
             {
                 continue;
             }
@@ -763,23 +824,22 @@ async fn commits_to_recover(
 async fn recover_refused_commits(
     state: &AppState,
     timezone: chrono_tz::Tz,
-    unrecoverable: &mut HashMap<String, DateTime<Utc>>,
+    deferred: &mut Deferred,
 ) -> Result<Checked> {
-    unrecoverable.retain(|_, at| Utc::now() - *at < RETRY_INTERVAL);
-    for (commit, existing) in commits_to_recover(state, unrecoverable, Utc::now()).await? {
+    deferred.forget_expired(Utc::now());
+    for (commit, existing) in commits_to_recover(state, &deferred.until, Utc::now()).await? {
         if !may_prepare(Utc::now(), timezone) {
             info!(%commit, "a refused Blueprint build's commit is checked once the Nest is idle or at night");
             return Ok(Checked::Waiting);
         }
         // One commit that cannot be looked at now (GitHub or the download
-        // failed) does not hold back the others; it is tried next round.
+        // failed) does not hold back the others: it waits a while.
         match recover_commit(state, &commit, existing.as_ref()).await {
-            Ok(true) => {}
-            Ok(false) => {
-                unrecoverable.insert(commit, Utc::now());
-            }
+            Ok(true) => deferred.checked(&commit),
+            Ok(false) => deferred.unrecoverable(commit, Utc::now()),
             Err(error) => {
                 warn!(%commit, error = %format!("{error:#}"), "could not check the commit of a refused Blueprint build");
+                deferred.failed(commit, Utc::now());
             }
         }
     }
