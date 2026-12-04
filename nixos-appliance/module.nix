@@ -347,6 +347,19 @@ in {
       unitConfig = { ConditionPathExists = "/var/lib/tiaris-nest/control/pending-system-generation.json"; FailureAction = "reboot"; JobTimeoutSec = "5min"; JobTimeoutAction = "reboot"; };
       serviceConfig = { Type = "oneshot"; ExecStart = command "generation-commit"; TimeoutStartSec = "5min"; };
     };
+    # Retires the generations a renamed boot entry left unable to start
+    # (runtime/generation_update.py, `sweep`). Optional upkeep: nothing
+    # requires it or waits for it, so a slow EFI partition cannot hold back
+    # SSH, nginx or the Nest service. It runs after the commit, when the
+    # records older update code may restore no longer name what it removes;
+    # the commit starts it again, and the daily collection sweeps too.
+    systemd.services.tiaris-nest-generation-sweep = (rootService "generation-sweep") // {
+      wantedBy = [ "multi-user.target" ];
+      requires = [ "tiaris-nest-first-boot.service" ];
+      after = [ "tiaris-nest-first-boot.service" "tiaris-nest-generation-commit.service" ];
+      unitConfig.RequiresMountsFor = [ "/var/lib/tiaris-nest/control" "/nix" ];
+      serviceConfig = { Type = "oneshot"; ExecStart = command "generation-sweep"; TimeoutStartSec = "20min"; Nice = 10; IOSchedulingClass = "idle"; };
+    };
     systemd.services.tiaris-nest-gc = (rootService "gc");
     systemd.services.tiaris-nest-disk-health = (rootService "disk-health") // {
       path = [ pkgs.coreutils pkgs.util-linux pkgs.smartmontools pkgs.nvme-cli pkgs.python3 runtime ];

@@ -645,13 +645,14 @@ class Recovery(unittest.TestCase):
         self.enterContext(patch.object(update, 'boot_entry', lambda generation, toplevel: {'id': 'entry-' + generation + toplevel}))
         self.enterContext(patch.object(update, 'terminal_matches', return_value=False))
         self.enterContext(patch.object(update, 'ROOTS', self.directory / 'roots'))
-        # Retirement has its own tests (test_boot_entries.py); every start sweeps.
+        # Retirement has its own tests (test_boot_entries.py) and its own unit.
         self.sweeps = self.enterContext(patch.object(update, 'sweep_stranded'))
 
     def test_source_fallback_restores_receipt_and_known_history(self):
         self.paths['PENDING'].write_bytes(state.canonical(self.receipt))
         update.recover_boot()
-        self.sweeps.assert_called_once_with()
+        # The start-up step never waits for the optional sweep.
+        self.sweeps.assert_not_called()
         self.assertEqual(json.loads(self.paths['INSTALLED'].read_text()), self.receipt['source_installed'])
         self.assertEqual(json.loads(self.paths['KNOWN'].read_text()), self.receipt['source_known_good'])
         self.assertFalse(self.paths['PENDING'].exists())

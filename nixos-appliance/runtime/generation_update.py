@@ -21,6 +21,7 @@ COMMIT = CONTROL / 'system-commit-intent.json'
 ROLLBACK = CONTROL / 'system-rollback-intent.json'
 INSTALLED = CONTROL / 'appliance-release.json'
 KNOWN = CONTROL / 'known-good-system.json'
+RETIRING = CONTROL / 'retiring-generations.json'
 REQUEST = INBOX / 'appliance-update-request.json'
 ROOM = INBOX / 'appliance-update-room.json'
 ROOTS = Path('/nix/var/nix/gcroots/tiaris-appliance')
@@ -278,10 +279,10 @@ def known_good(identity, installed):
 
 def recover_boot():
     """At every start, before the Nest's services: finish or undo the
-    update this start belongs to, then retire what a renamed boot entry left
-    unable to start (`sweep_stranded`)."""
+    update this start belongs to. Retiring what a renamed boot entry left
+    unable to start (`sweep`) is optional and runs on its own, after the
+    commit: a slow EFI partition must not hold back the Nest's services."""
     recover_transaction()
-    sweep_stranded()
 
 
 def recover_transaction():
@@ -395,31 +396,65 @@ def rehearse_database(verified, cache):
     return retire
 
 
+def journaled():
+    """What a retirement cut off half-way was removing (`retire_generations`)."""
+    try:
+        return [row for row in load(RETIRING)['generations']
+                if re.fullmatch('[1-9][0-9]*', row.get('system_generation', ''))]
+    except FileNotFoundError:
+        return []
+
+
+def drop_root(generation, toplevel):
+    """The store root of a retained generation, unless it roots another
+    system now (Nix gave the number again)."""
+    root = ROOTS / ('good-' + generation)
+    if root.is_symlink() and (not toplevel or os.readlink(root) == toplevel):
+        root.unlink()
+
+
 def retire_generations(rows):
     """Remove retained generations that could not run after the update: on
     the candidate's database schema (`rehearse_database`), or from an entry
-    its installer renames (`stranded_generations`). Pruning first keeps this
-    idempotent: a crash before the receipt update repeats the same removal,
-    and a crash after it leaves nothing bootable behind."""
+    its installer renames (`stranded_generations`). The journal comes first:
+    a generation without a record is known only by its profile link, which
+    goes before its store root, so a cut in between still knows the root.
+    Pruning before the record keeps this idempotent: a crash repeats the same
+    removal, and a crash after it leaves nothing bootable behind. Only
+    between updates: older update code restores the records an open update
+    sealed, which must still name what exists (`sweep_stranded`)."""
     if not rows:
         return
     source = current()['system_generation']
+    rows = [{'system_generation': row['system_generation'], 'system_toplevel': row.get('system_toplevel')}
+            for row in rows]
     for row in rows:
         generation = row['system_generation']
         if generation == source or not re.fullmatch('[1-9][0-9]*', generation):
             raise ValueError('refusing to retire the booted or an invalid generation')
+    pending = {row['system_generation'] for row in rows}
+    save(RETIRING, {'schema': 'tiaris.nest.retiring-generations.v1',
+                    'generations': rows + [row for row in journaled() if row['system_generation'] not in pending]})
+    for row in rows:
+        generation = row['system_generation']
         link = PROFILES / ('system-' + generation + '-link')
         # A number Nix gave again to another system is not this generation.
-        if link.is_symlink() and (not row.get('system_toplevel') or str(link.resolve()) == row['system_toplevel']):
+        if link.is_symlink() and (not row['system_toplevel'] or str(link.resolve()) == row['system_toplevel']):
             run('nix-env', '--profile', PROFILE, '--delete-generations', generation)
-        (ROOTS / ('good-' + generation)).unlink(missing_ok=True)
+        drop_root(generation, row['system_toplevel'])
+    if ROOTS.exists():
+        sync_dir(ROOTS)
     # Its record goes last: until then every start finds it again.
     drop_stale_entries()
-    retired = {row['system_generation'] for row in rows}
     known = load(KNOWN)
     save(KNOWN, {'schema': known['schema'],
-                 'generations': [row for row in known['generations'] if row['system_generation'] not in retired]})
-    print('Retired generations that could not run after this update: ' + ', '.join(sorted(retired)), flush=True)
+                 'generations': [row for row in known['generations'] if row['system_generation'] not in pending]})
+    left = [row for row in journaled() if row['system_generation'] not in pending]
+    if left:
+        save(RETIRING, {'schema': 'tiaris.nest.retiring-generations.v1', 'generations': left})
+    else:
+        remove(RETIRING)
+    print('Retired generations that could not run after this update: ' + ', '.join(sorted(pending)), flush=True)
 
 
 # The first release whose start-up code finds its boot entry under NixOS
@@ -511,20 +546,89 @@ def stranded(protect):
     return rows
 
 
+def update_open():
+    """Whether an update is armed or being armed. Its seal holds the records
+    the update's source restores when the candidate fails, and older update
+    code (0.2.213 and before) restores them as they were."""
+    return PENDING.exists() or PREPARE.exists()
+
+
+def hide_stranded(rows):
+    """Take stranded generations off the boot menu and leave them otherwise
+    whole: their entries go, nothing else. The next installer writes them
+    again; the next pass between updates retires them."""
+    hidden = {row['system_generation'] for row in rows}
+    removed = False
+    for row in boot_entries():
+        if row['id'] != SOURCE_COPY and row['generation'] in hidden:
+            row['path'].unlink(missing_ok=True)
+            removed = True
+    if removed:
+        sync_dir(appliance_state.ENTRIES)
+        print('Hid generations that cannot start from the boot menu until the update ends: '
+              + ', '.join(sorted(hidden)), flush=True)
+
+
+def forget_gone(protect):
+    """Drop the records of generations that are gone: a record restored from
+    an update's seal may still name one. Never those of `protect`."""
+    if not KNOWN.exists():
+        return
+    known = load(KNOWN)
+    live = [row for row in known['generations'] if row['system_generation'] in protect or starts_live_generation(
+        {'generation': row['system_generation'], 'toplevel': row.get('system_toplevel')})]
+    if len(live) != len(known['generations']):
+        save(KNOWN, {**known, 'generations': live})
+
+
 def sweep_stranded():
-    """At every start and after every commit: retire the generations a
+    """After every commit and start, and daily: retire the generations a
     renamed entry left unable to start, and the entries of generations that
     are gone, which an interrupted retirement leaves. The update that armed
     the crossing may have run older code that kept them, and a power cut may
     stop a retirement half-way; each pass finishes what the last one left.
-    A failure waits for the next pass: the Nest's services must start."""
+    While an update is open the generations only leave the boot menu: older
+    update code restores records that must still name them. A failure waits
+    for the next pass."""
     try:
-        retire_generations(stranded(protected_generations()))
+        protect = protected_generations()
+        if update_open():
+            hide_stranded(stranded(protect))
+            return
+        retire_generations([row for row in journaled() if row['system_generation'] not in protect])
+        retire_generations(stranded(protect))
         if any(row['id'] != SOURCE_COPY and not starts_live_generation(row) for row in boot_entries()):
             drop_stale_entries()
+        forget_gone(protect)
     except Exception as error:
-        print('Retiring generations that cannot start waits for the next start: '
+        print('Retiring generations that cannot start waits for the next pass: '
               + type(error).__name__ + ': ' + str(error), flush=True)
+
+
+SWEEP_LOCK_WAIT = 600
+
+
+def sweep():
+    """The sweep's own unit, after the commit at every start and once a
+    commit asks for it. It waits a while for the update or the garbage
+    collection to let go of the maintenance lock, then leaves it to the
+    next pass."""
+    deadline = time.monotonic() + SWEEP_LOCK_WAIT
+    while True:
+        try:
+            with maintenance_lock():
+                sweep_stranded()
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                print('Retiring generations that cannot start waits for the next pass: '
+                      'the Nest is busy with maintenance.', flush=True)
+                return
+            time.sleep(5)
+
+
+def request_sweep():
+    run('systemctl', '--no-block', 'start', 'tiaris-nest-generation-sweep.service')
 
 
 class BootPartitionFull(ValueError):
@@ -1007,8 +1111,8 @@ def retain(receipt, installed):
     generation whose release cannot start from a renamed entry does not
     count among them: the update's source may be older code that kept it
     (0.2.211 kept 0.2.205). It stays recorded until `sweep_stranded`, right
-    after the commit or at a later start, removed its generation, store root
-    and entries."""
+    after the commit (`request_sweep`) or at a later start, removed its
+    generation, store root and entries."""
     rows = load(KNOWN)['generations']
     selected = known_good(current(), installed)
     rows = [selected] + [row for row in rows if row['system_generation'] != selected['system_generation']]
@@ -1064,7 +1168,11 @@ def commit():
             except Exception as error:
                 # Success is already durable; pruning is separate maintenance.
                 print('Committed generation needs retained-generation cleanup: ' + type(error).__name__, flush=True)
-            sweep_stranded()
+            try:
+                request_sweep()
+            except Exception as error:
+                print('Retiring generations that cannot start waits for the next start: '
+                      + type(error).__name__, flush=True)
         except Exception as failure:
             if terminal_matches(receipt):
                 raise # durable success must never be rewritten as rollback
@@ -1080,6 +1188,8 @@ def commit():
 
 def gc():
     with maintenance_lock():
-        if PENDING.exists() or PREPARE.exists():
+        if update_open():
             return
+        # Records of retired generations must not be rooted again.
+        sweep_stranded()
         collect_garbage()

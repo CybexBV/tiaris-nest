@@ -86,5 +86,17 @@ let
     nginxHandlesClassroomConcurrency =
       installed.services.nginx.eventsConfig == "worker_connections 4096;"
       && installed.services.nginx.appendConfig == "worker_rlimit_nofile 16384;";
+    # Retiring stranded generations is optional upkeep: no unit requires it
+    # or waits for it (a stalled EFI partition must not hold back SSH, nginx
+    # or the Nest service), and it runs after the commit.
+    generationSweepHoldsNothingBack = let
+      units = installed.systemd.services;
+      sweep = units.tiaris-nest-generation-sweep;
+      waitsFor = unit: (unit.requires or [ ]) ++ (unit.requisite or [ ]) ++ (unit.bindsTo or [ ]) ++ (unit.after or [ ]);
+    in builtins.all (name: !(builtins.elem "tiaris-nest-generation-sweep.service" (waitsFor units.${name})))
+        (builtins.attrNames units)
+      && sweep.before == [ ] && sweep.requiredBy == [ ]
+      && builtins.elem "tiaris-nest-generation-commit.service" sweep.after
+      && sweep.serviceConfig.TimeoutStartSec == "20min";
   };
 in assert builtins.all (value: value) (builtins.attrValues checks); checks

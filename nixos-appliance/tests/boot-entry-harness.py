@@ -7,12 +7,14 @@ to do with booting is stood in for: the signed bundle and its store import,
 Tiaris contact, the health checks, the release inputs and the status
 directory's owner. The test script restarts the machine itself.
 
-    harness.py init | arm TOPLEVEL [--cut-after-installer] | commit [--unhealthy] | recover | state | forget N
+    harness.py init | arm TOPLEVEL [--cut-after-installer] | commit [--unhealthy] | recover | sweep | state | forget N
 
 `--release ID` names the release being installed (init, arm, commit;
 default 0.2.300). `--older` runs arm, commit and recover as the update code
 of 0.2.213 and older: it keeps every retained generation, whatever its
-release, and never sweeps. `--fail-retire` fails every profile generation
+release, and never sweeps. `sweep` is the sweep's own unit
+(tiaris-nest-generation-sweep), which the start-up step and the commit no
+longer run themselves. `--fail-retire` fails every profile generation
 deletion; `--cut-retire` cuts the power right after the first one. `forget N`
 drops generation N's record, as older code's cut-off cleanup could.
 """
@@ -42,7 +44,7 @@ def setup(cut_after_installer=False, unhealthy=False, older=False, fail_retire=F
     for name in ('control', 'status', 'roots'):
         (ROOT / name).mkdir(parents=True, exist_ok=True)
     state.STATUS = update.STATUS = ROOT / 'status'
-    for name in ('PENDING', 'PREPARE', 'COMMIT', 'ROLLBACK', 'INSTALLED', 'KNOWN'):
+    for name in ('PENDING', 'PREPARE', 'COMMIT', 'ROLLBACK', 'INSTALLED', 'KNOWN', 'RETIRING'):
         setattr(update, name, ROOT / 'control' / getattr(update, name).name)
     update.ROOTS = ROOT / 'roots'
     real_load, real_read, real_run = update.load, update.read, update.run
@@ -113,6 +115,8 @@ def report():
         'known': [row['system_generation'] for row in json.loads(known.read_text())['generations']] if known.exists() else [],
         'status': [status().get('status'), status().get('stage'), status().get('rollback_reason')],
         'pending': update.PENDING.exists(), 'prepare': update.PREPARE.exists(),
+        'roots': sorted(path.name for path in update.ROOTS.iterdir()) if update.ROOTS.exists() else [],
+        'retiring': [row['system_generation'] for row in update.journaled()],
     }
 
 
@@ -138,6 +142,8 @@ def main():
         update.commit()
     elif command == 'recover':
         update.recover_boot()
+    elif command == 'sweep':
+        update.sweep()
     elif command == 'forget':
         known = state.load(update.KNOWN)
         state.save(update.KNOWN, {**known, 'generations': [row for row in known['generations']
