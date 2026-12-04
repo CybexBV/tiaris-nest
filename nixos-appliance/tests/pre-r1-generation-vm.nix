@@ -103,8 +103,10 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
     def hashed(name):
         return name.startswith("nixos-") and len(name) == len("nixos-") + 64 + len(".conf") and "generation" not in name
 
-    def entry_of(report, generation):
-        rows = [row[0] for row in report["entries"] if row[1] == generation]
+    def entry_of(report, generation, toplevel):
+        # A generation also has entries for its specialisations: the one
+        # that starts the generation's own system.
+        rows = [row[0] for row in report["entries"] if row[1] == generation and row[2] == toplevel]
         assert len(rows) == 1, report
         return rows[0]
 
@@ -113,6 +115,7 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
     assert variant() == "base"
     systems = {name: machine.succeed(f"readlink -f /run/current-system/specialisation/{name}").strip()
                for name in ("r1", "cross")}
+    systems["base"] = machine.succeed("readlink -f /run/current-system").strip()
 
     with subtest("0.2.205 starts from the entry name it knows"):
         initial = harness("init", "--release", "0.2.205")
@@ -132,7 +135,7 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
     with subtest("R1 arms the crossing; 0.2.205 cannot start from its renamed entry"):
         armed = harness("arm", systems["cross"], "--release", "0.2.213", "--older")
         assert all(hashed(name) for name in armed["files"]), armed
-        renamed = entry_of(armed, "1")
+        renamed = entry_of(armed, "1", systems["base"])
         machine.succeed(f"bootctl set-oneshot {renamed}")
         restart()
         assert variant() == "base", variant()
@@ -159,7 +162,7 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
         assert sorted(item["id"] for item in listed if item["id"].startswith("nixos-")) == sorted(committed["files"]), listed
 
     with subtest("the way back to R1 starts under its new name"):
-        r1 = entry_of(committed, "2")
+        r1 = entry_of(committed, "2", systems["r1"])
         machine.succeed(f"bootctl set-oneshot {r1}")
         restart()
         assert variant() == "r1", variant()
