@@ -1,4 +1,5 @@
-"""Runs the appliance update's boot steps in a test VM (boot-entry-names-vm.nix).
+"""Runs the appliance update's boot steps in a test VM (boot-entry-names-vm.nix and
+pre-r1-generation-vm.nix).
 
 The real generation_update and appliance_state code drives the real profile,
 ESP, EFI variables, bootctl and boot loader installers. Only what has nothing
@@ -7,6 +8,10 @@ Tiaris contact, the health checks, the release inputs and the status
 directory's owner. The test script restarts the machine itself.
 
     harness.py init | arm TOPLEVEL [--cut-after-installer] | commit [--unhealthy] | recover | state
+
+`--release ID` names the release being installed (init, arm, commit;
+default 0.2.300). `--older` runs arm and commit as the update code of
+0.2.213 and older: it keeps every retained generation, whatever its release.
 """
 import contextlib
 import json
@@ -29,7 +34,7 @@ class PowerCut(BaseException):
     """No handler of the update code runs after this."""
 
 
-def setup(cut_after_installer=False, unhealthy=False):
+def setup(cut_after_installer=False, unhealthy=False, older=False):
     for name in ('control', 'status', 'roots'):
         (ROOT / name).mkdir(parents=True, exist_ok=True)
     state.STATUS = update.STATUS = ROOT / 'status'
@@ -65,6 +70,8 @@ def setup(cut_after_installer=False, unhealthy=False):
     update.cleanup = lambda receipt: None
     update.verify_observed_versions = lambda expected: None
     update.maintenance_lock = contextlib.nullcontext
+    if older:
+        update.reads_entry_names = lambda row: True
     if unhealthy:
         def fail_health(pxe_required):
             raise RuntimeError('candidate health deadline expired')
@@ -103,7 +110,10 @@ def report():
 
 def main():
     command, arguments = sys.argv[1], sys.argv[2:]
-    setup(cut_after_installer='--cut-after-installer' in arguments, unhealthy='--unhealthy' in arguments)
+    if '--release' in arguments:
+        RELEASE['release_id'] = arguments[arguments.index('--release') + 1]
+    setup(cut_after_installer='--cut-after-installer' in arguments, unhealthy='--unhealthy' in arguments,
+          older='--older' in arguments)
     if command == 'init':
         booted = state.current()
         state.save(update.INSTALLED, {'schema': 'tiaris.nest.installed-appliance.v3', 'release': RELEASE,

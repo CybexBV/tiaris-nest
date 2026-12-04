@@ -235,7 +235,7 @@ class AcrossTheRename(unittest.TestCase):
         self.save('installed', self.installed(5))
         self.save('known', {'schema': 'tiaris.nest.known-good-system.v3', 'generations': [
             {'system_generation': str(n), 'system_toplevel': self.systems[n], 'loader_entry': f'nixos-generation-{n}.conf',
-             'release': {}, 'system_closure_sha256': 'c' * 64} for n in (5, 4, 3)]})
+             'release': self.release, 'system_closure_sha256': 'c' * 64} for n in (5, 4, 3)]})
 
     def save(self, name, value):
         (self.control / name).write_bytes(state.canonical(value))
@@ -399,6 +399,79 @@ class AcrossTheRename(unittest.TestCase):
         update.commit()
         self.assertEqual(self.statuses[-1], ('succeeded', 'committed'))
         self.assertEqual(machine.variable('LoaderEntryDefault'), self.entry_of(6))
+
+    def keep_a_release_before_r1(self):
+        """What 0.2.205 -> 0.2.211 (R1) left: generation 4 runs 0.2.205,
+        whose start-up code reads only 26.05's entry names, and generation 5,
+        booted, runs R1. Generation 3 is gone."""
+        machine = self.machine
+        machine.link(3).unlink()
+        machine.install(self.systems[5], '26.05')
+        self.save('known', {'schema': 'tiaris.nest.known-good-system.v3', 'generations': [
+            {'system_generation': str(n), 'system_toplevel': self.systems[n], 'loader_entry': f'nixos-generation-{n}.conf',
+             'release': {**self.release, 'release_id': release}, 'system_closure_sha256': 'c' * 64}
+            for n, release in ((5, '0.2.211'), (4, '0.2.205'))]})
+        self.assertEqual(machine.generations(), [4, 5])
+
+    def offered(self):
+        return {row['generation'] for row in state.boot_entries()}
+
+    def test_the_commit_retires_a_release_before_r1_that_older_update_code_kept(self):
+        # Production's 0.2.205 -> 0.2.211 -> 0.2.213: the crossing was armed
+        # by R1's code, which keeps every retained generation, and its
+        # installer renamed 0.2.205's entry too.
+        machine = self.machine
+        self.keep_a_release_before_r1()
+        self.systems[6] = machine.system('g6', '26.11')
+        with patch.object(update, 'reads_entry_names', lambda row: True):
+            self.arm(self.systems[6])
+        self.assertTrue(self.hashed(), self.names())
+        self.assertEqual(self.offered(), {'4', '5', '6'})
+        self.assertEqual(machine.start(), self.entry_of(6))
+        update.commit()
+        self.assertEqual(self.statuses[-1], ('succeeded', 'committed'))
+        # Three generations fit, but 0.2.205 could not start from its new
+        # name: it leaves the boot menu with the commit.
+        self.assertEqual(machine.generations(), [5, 6])
+        self.assertEqual([row['system_generation'] for row in self.read_control('known')['generations']], ['6', '5'])
+        self.assertEqual(self.offered(), {'5', '6'})
+        # The way back to R1 stays: picked by hand, it starts and knows itself.
+        machine.set_variable('LoaderEntryOneShot', self.entry_of(5))
+        self.assertEqual(machine.start(), self.entry_of(5))
+        self.assertEqual(state.current()['system_generation'], '5')
+        update.recover_boot()
+        self.assertEqual(machine.start(), self.entry_of(6))
+
+    def test_arming_retires_a_release_before_r1_before_the_installer_renames_it(self):
+        machine = self.machine
+        self.keep_a_release_before_r1()
+        self.systems[6] = machine.system('g6', '26.11')
+        installed_with = []
+        install = machine.install
+        def recording_install(toplevel, scheme):
+            installed_with.append(machine.generations())
+            install(toplevel, scheme)
+        with patch.object(machine, 'install', recording_install):
+            self.arm(self.systems[6])
+        self.assertEqual(installed_with, [[5, 6]])
+        self.assertEqual(self.offered(), {'5', '6'})
+        # The candidate does not start: the way back is R1, and 0.2.205
+        # stays gone, also from the receipts the rollback restores.
+        machine.set_variable('LoaderEntryOneShot', '')
+        self.assertEqual(machine.start(), self.entry_of(5))
+        update.recover_boot()
+        self.assertEqual(self.statuses[-1], ('rolled_back', 'boot_fallback'))
+        self.assertEqual(machine.generations(), [5])
+        self.assertEqual([row['system_generation'] for row in self.read_control('known')['generations']], ['5'])
+        self.assertEqual(self.offered(), {'5'})
+
+    def test_a_release_reads_the_new_names_from_r1_on(self):
+        for release, reads in (('0.2.205', False), ('0.2.206-dev.4', False), ('0.2.21', False), ('0.2.207', True),
+                               ('0.2.207-dev.1', True), ('0.2.213', True), ('0.3.0', True), ('1.0.0', True),
+                               ('', False), ('0.2', False), ('v0.2.213', False), ('00.2.213', False)):
+            self.assertIs(update.reads_entry_names({'release': {'release_id': release}}), reads, release)
+        for row in ({}, {'release': {}}, {'release': None}, {'release': {'release_id': 213}}):
+            self.assertFalse(update.reads_entry_names(row), row)
 
 
 class BootedEntry(unittest.TestCase):

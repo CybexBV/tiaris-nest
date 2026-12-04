@@ -26,8 +26,16 @@
 //! `evaluation_failed`, `provenance_unverified` or `insufficient_disk`.
 //! Ready commits are admitted by `build_target` and reported to Manage, which
 //! offers them to the organization as a software update.
+//!
+//! A Blueprint job at a commit this Nest has no record of is refused
+//! (`target_not_allowed`): a school released it on a commit another Nest
+//! found ready, and this one replaced that Nest or joined later. The Nest then
+//! runs the same check for that commit itself (`recover`), against whichever
+//! of its release pins' channels has it after that pin: its own release, or
+//! during a move the earlier release (`release_pin::release_pins`). Ready, it
+//! is admitted, and Manage builds again.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::OnceLock,
     time::Duration,
@@ -46,7 +54,7 @@ use crate::{
     AppState, build,
     config::AppConfig,
     manage_source,
-    release_pin::{self, RELEASE_PIN},
+    release_pin::{self, RELEASE_PIN, ReleasePin},
     subprocess::run_bounded_command,
 };
 
@@ -154,6 +162,16 @@ fn check_now() -> &'static Notify {
     static CHECK_NOW: OnceLock<Notify> = OnceLock::new();
     CHECK_NOW.get_or_init(Notify::new)
 }
+
+fn recover_now() -> &'static Notify {
+    static RECOVER_NOW: OnceLock<Notify> = OnceLock::new();
+    RECOVER_NOW.get_or_init(Notify::new)
+}
+
+/// One commit is evaluated at a time, whoever asks: the channel check or the
+/// recovery of a refused commit. Each holds a private store and the work of
+/// a whole evaluation.
+static EVALUATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Nest follows only the channel of its own NixOS release
 /// (`release_pin::channel`); moving to the next release is a Nest release
@@ -520,6 +538,7 @@ pub fn spawn(state: AppState) {
         return;
     }
     findings::spawn(state.clone());
+    tokio::spawn(recover(state.clone()));
     tokio::spawn(run(state));
 }
 
@@ -635,6 +654,159 @@ fn pending_request(state: &CheckState) -> Option<String> {
         .is_none_or(|handled| requested > handled)
         .then(|| state.check_requested_at.clone())
         .flatten()
+}
+
+/// How often refused commits are looked at without a new refusal: as often as
+/// Manage tries such a build again.
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Refused commits looked at in one round, the most recently refused first.
+const MAX_REFUSED_COMMITS: i64 = 8;
+
+/// A Blueprint job was refused at a commit this Nest neither pins nor found
+/// ready (`target_not_allowed`): look whether this Nest approves it itself.
+pub(crate) fn commit_refused() {
+    recover_now().notify_one();
+}
+
+/// Approve refused commits again: at the start, after each refusal and
+/// hourly. A commit to evaluate waits for a quiet Nest or the night, as the
+/// channel check's does; Manage tries its build again once this Nest reports
+/// it ready.
+async fn recover(state: AppState) {
+    // Commits no pin's channel has: asked again a day later at the earliest.
+    let mut unrecoverable = HashMap::new();
+    loop {
+        let waiting = match recover_refused_commits(&state, local_timezone(), &mut unrecoverable)
+            .await
+        {
+            Ok(checked) => matches!(checked, Checked::Waiting),
+            Err(error) => {
+                warn!(error = %format!("{error:#}"), "could not check the commits of refused Blueprint builds");
+                false
+            }
+        };
+        let wait = if waiting {
+            WAITING_POLL
+        } else {
+            RECOVERY_INTERVAL
+        };
+        tokio::select! {
+            _ = sleep(wait) => {}
+            _ = recover_now().notified() => {}
+        }
+    }
+}
+
+/// The commits of Blueprint jobs this Nest refused as not allowed, the most
+/// recently refused first.
+async fn refused_commits(db: &SqlitePool) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar::<_, String>(
+        "SELECT json_extract(build_spec, '$.nixpkgs_commit') AS commit_rev FROM nest_build_jobs
+         WHERE json_valid(build_spec) AND json_valid(cache_metadata)
+           AND json_type(build_spec, '$.nixpkgs_commit') = 'text'
+           AND json_type(build_spec, '$.build_input') = 'object'
+           AND json_extract(cache_metadata, '$.error_kind') = 'target_not_allowed'
+         GROUP BY commit_rev
+         ORDER BY MAX(id) DESC
+         LIMIT ?",
+    )
+    .bind(MAX_REFUSED_COMMITS)
+    .fetch_all(db)
+    .await?)
+}
+
+/// The refused commits to check: not a pin, with no verdict of this Nest
+/// that stands (`needs_evaluation`), and not found on any pin's channel in
+/// the last day.
+async fn commits_to_recover(
+    state: &AppState,
+    unrecoverable: &HashMap<String, DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<Vec<(String, Option<DetectedRow>)>> {
+    let pins = crate::config::workstation_nixpkgs_commits(&state.config);
+    let mut commits = Vec::new();
+    for commit in refused_commits(&state.db).await? {
+        if !valid_commit(&commit)
+            || pins.contains(&commit)
+            || unrecoverable
+                .get(&commit)
+                .is_some_and(|at| now - *at < RETRY_INTERVAL)
+        {
+            continue;
+        }
+        let existing = detected_row(&state.config.paths.data_dir, &commit).await?;
+        if needs_evaluation(existing.as_ref(), now) {
+            commits.push((commit, existing));
+        }
+    }
+    Ok(commits)
+}
+
+async fn recover_refused_commits(
+    state: &AppState,
+    timezone: chrono_tz::Tz,
+    unrecoverable: &mut HashMap<String, DateTime<Utc>>,
+) -> Result<Checked> {
+    unrecoverable.retain(|_, at| Utc::now() - *at < RETRY_INTERVAL);
+    for (commit, existing) in commits_to_recover(state, unrecoverable, Utc::now()).await? {
+        if !may_prepare(Utc::now(), timezone) {
+            info!(%commit, "a refused Blueprint build's commit is checked once the Nest is idle or at night");
+            return Ok(Checked::Waiting);
+        }
+        // One commit that cannot be looked at now (GitHub or the download
+        // failed) does not hold back the others; it is tried next round.
+        match recover_commit(state, &commit, existing.as_ref()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                unrecoverable.insert(commit, Utc::now());
+            }
+            Err(error) => {
+                warn!(%commit, error = %format!("{error:#}"), "could not check the commit of a refused Blueprint build");
+            }
+        }
+    }
+    Ok(Checked::Done)
+}
+
+/// Approve `commit` as the Nest that found it did: it must be on the channel
+/// of one of this Nest's release pins after that pin (during a move also the
+/// earlier release's: `release_pin::release_pins`), and this Nest's own
+/// check, against that pin, finds it ready; its narHash pins every later
+/// fetch. The verdict is recorded and reported as any detected commit's.
+/// Whether a pin's channel has the commit.
+async fn recover_commit(
+    state: &AppState,
+    commit: &str,
+    existing: Option<&DetectedRow>,
+) -> Result<bool> {
+    let mut pin = None;
+    for candidate in release_pin::release_pins() {
+        match provenance(candidate, commit).await? {
+            Ok(()) => {
+                pin = Some(candidate);
+                break;
+            }
+            Err(reason) => {
+                info!(%commit, %reason, "a refused Blueprint build's commit is not of this release pin")
+            }
+        }
+    }
+    let Some(pin) = pin else {
+        warn!(%commit, "a refused Blueprint build's commit is on no channel this Nest builds: it stays refused");
+        return Ok(false);
+    };
+    let metadata = flake_metadata(
+        &state.config,
+        commit,
+        existing.map(|row| row.nar_hash.as_str()),
+    )
+    .await?;
+    if metadata.last_modified <= pin.last_modified {
+        bail!("refused commit {commit} is not newer than its release pin");
+    }
+    info!(%commit, channel = %pin.channel(), "checking the commit of a refused Blueprint build");
+    evaluate_and_record(state, pin, commit, &metadata, Ok(())).await?;
+    Ok(true)
 }
 
 /// Record a handled request and, when a check ran (`outcome`), its result.
@@ -768,7 +940,7 @@ async fn check(state: &AppState, prepare: Prepare) -> Result<Checked> {
                     return Ok(Checked::Waiting);
                 }
             }
-            evaluate_and_record(state, &channel, &commit, existing.as_ref()).await?;
+            evaluate_channel_commit(state, &commit, existing.as_ref()).await?;
         }
     }
     Ok(Checked::Done)
@@ -893,9 +1065,10 @@ async fn forget_verdicts_of_other_builds(data_dir: &Path) -> bool {
     forgot
 }
 
-async fn evaluate_and_record(
+/// The newest commit of this Nest's channel, judged against its own release
+/// pin.
+async fn evaluate_channel_commit(
     state: &AppState,
-    channel: &str,
     commit: &str,
     existing: Option<&DetectedRow>,
 ) -> Result<()> {
@@ -910,6 +1083,7 @@ async fn evaluate_and_record(
     }
     // Commits of an earlier release (kept while Blueprints use them) do not
     // order this release's.
+    let channel = RELEASE_PIN.channel();
     let newest = detected_rows(&state.config.paths.data_dir)
         .await?
         .iter()
@@ -920,7 +1094,21 @@ async fn evaluate_and_record(
     if newest.is_some_and(|newest| metadata.last_modified < newest) {
         bail!("channel commit {commit} is older than a commit this Nest already detected");
     }
-    let provenance = verify_provenance(channel, commit).await;
+    let provenance = verify_provenance(&RELEASE_PIN, commit).await;
+    evaluate_and_record(state, &RELEASE_PIN, commit, &metadata, provenance).await
+}
+
+/// Judge a commit of `pin`'s release, whose provenance was looked at, and
+/// record the verdict under that release's channel.
+async fn evaluate_and_record(
+    state: &AppState,
+    pin: &ReleasePin,
+    commit: &str,
+    metadata: &FlakeMetadata,
+    provenance: Result<()>,
+) -> Result<()> {
+    let _one_at_a_time = EVALUATION.lock().await;
+    let channel = pin.channel();
     let disk = enough_disk(&state.config);
     let outcome = match (provenance, disk) {
         (Err(error), _) => {
@@ -943,7 +1131,7 @@ async fn evaluate_and_record(
             info!(%commit, %channel, "evaluating NixOS channel commit");
             match tokio::time::timeout(
                 CHECK_TIME_LIMIT,
-                evaluate_commit(&state.config, commit, &metadata),
+                evaluate_commit(&state.config, pin, commit, metadata),
             )
             .await
             {
@@ -963,8 +1151,8 @@ async fn evaluate_and_record(
         &state.db,
         &state.config.paths.data_dir,
         commit,
-        channel,
-        &metadata,
+        &channel,
+        metadata,
         &outcome,
     )
     .await?;
@@ -978,19 +1166,35 @@ async fn evaluate_and_record(
     Ok(())
 }
 
-/// The commit is on the channel's branch of NixOS/nixpkgs (an ancestor of,
-/// or the same as, its tip) and descends from the release pin. A fork-only
-/// commit diverges from the branch. Any failure leaves the commit unverified.
-async fn verify_provenance(channel: &str, commit: &str) -> Result<()> {
-    let on_branch = github_compare(commit, channel).await?;
+/// The commit is on the branch of `pin`'s channel on NixOS/nixpkgs (an
+/// ancestor of, or the same as, its tip) and descends from the pin. A
+/// fork-only commit diverges from the branch. Any failure leaves the commit
+/// unverified.
+async fn verify_provenance(pin: &ReleasePin, commit: &str) -> Result<()> {
+    provenance(pin, commit)
+        .await?
+        .map_err(|reason| anyhow!(reason))
+}
+
+/// GitHub's verdict on `verify_provenance`: `Ok(Err(why))` when it says the
+/// commit is not on the channel after the pin, `Err` when it could not be
+/// asked.
+async fn provenance(pin: &ReleasePin, commit: &str) -> Result<std::result::Result<(), String>> {
+    let channel = pin.channel();
+    let on_branch = github_compare(commit, &channel).await?;
     if !matches!(on_branch.as_str(), "ahead" | "identical") {
-        bail!("{commit} is not on NixOS/nixpkgs {channel} (compare status {on_branch})");
+        return Ok(Err(format!(
+            "{commit} is not on NixOS/nixpkgs {channel} (compare status {on_branch})"
+        )));
     }
-    let after_pin = github_compare(RELEASE_PIN.commit, commit).await?;
+    let after_pin = github_compare(pin.commit, commit).await?;
     if after_pin != "ahead" {
-        bail!("{commit} does not descend from the release pin (compare status {after_pin})");
+        return Ok(Err(format!(
+            "{commit} does not descend from the release pin {} (compare status {after_pin})",
+            pin.commit
+        )));
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// GitHub's comparison of `base...head` on NixOS/nixpkgs: `ahead` when head
@@ -1214,6 +1418,7 @@ struct EvaluatedRelease {
 /// shipped Tiaris source) are returned and record nothing.
 async fn evaluate_commit(
     config: &AppConfig,
+    pin: &ReleasePin,
     commit: &str,
     metadata: &FlakeMetadata,
 ) -> Result<DetectedOutcome> {
@@ -1231,6 +1436,7 @@ async fn evaluate_commit(
     check_config.build.work_dir = work.path.join("stores");
     let result = evaluate_commit_in(
         &check_config,
+        pin,
         commit,
         metadata,
         &manage_source_url,
@@ -1338,8 +1544,10 @@ fn write_private_file(path: PathBuf, contents: &str) -> Result<()> {
         .with_context(|| format!("write {}", path.display()))
 }
 
+/// The check of `commit` against `pin`, of the same NixOS release.
 async fn evaluate_commit_in(
     config: &AppConfig,
+    pin: &ReleasePin,
     commit: &str,
     metadata: &FlakeMetadata,
     manage_source_url: &str,
@@ -1356,11 +1564,11 @@ async fn evaluate_commit_in(
             ));
         }
     };
-    if evaluated.release != RELEASE_PIN.release {
+    if evaluated.release != pin.release {
         bail!(
             "commit {commit} is NixOS {}, not {}; Nest does not cross releases",
             evaluated.release,
-            RELEASE_PIN.release
+            pin.release
         );
     }
     let kernel = evaluated
@@ -1386,7 +1594,7 @@ async fn evaluate_commit_in(
     )?;
     write_reference_flake(
         &pin_flake,
-        &build::nixpkgs_flake_ref(RELEASE_PIN.commit, None)?,
+        &build::nixpkgs_flake_ref(pin.commit, None)?,
         manage_source_url,
     )?;
     let installable =

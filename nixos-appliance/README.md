@@ -573,7 +573,16 @@ Boot entries are known by what they start (`version Generation N` and
 `nixos-generation-N.conf`, NixOS 26.11 `nixos-<SHA-256 of the contents>.conf`, and
 26.11's installer renames every entry it keeps at its first switch. A 26.05
 installer (after a rollback over that switch) leaves 26.11's names behind; entries
-of generations that are gone are removed under either name.
+of generations that are gone are removed under either name. Releases before R1
+(0.2.207) read only `nixos-generation-N.conf`: started from a renamed entry their
+start-up checks fail and the Nest service, web server and SSH never start. So a
+retained generation of such a release leaves the boot menu, as a release whose
+database is incompatible does: when an update is armed, before the installer
+runs, and again when an update commits, for one that older update code armed
+(0.2.205 -> 0.2.211 -> 0.2.213 kept all three). The source, R1 or later
+(`release/minimum-source-release`), stays the way back. Nothing picks a retained
+generation by itself: the EFI default is always the running or committed
+generation, and a rollback goes to the update's source.
 
 Fsync preparation intent before any profile/ESP mutation, copy the source's entry
 to `loader/entries/tiaris-nest-source.conf` (a name no NixOS installer removes) and

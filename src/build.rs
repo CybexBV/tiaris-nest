@@ -538,6 +538,11 @@ async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
                 )),
             )
             .await?;
+            if spec.build_input.is_some() {
+                // A commit another Nest found ready: this Nest checks it
+                // itself, and Tiaris tries again once it reports it ready.
+                crate::software_updates::commit_refused();
+            }
             return Ok(());
         }
     };

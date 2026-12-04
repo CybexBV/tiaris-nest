@@ -387,9 +387,11 @@ def rehearse_database(verified, cache):
 
 
 def retire_generations(rows):
-    """Remove retained generations that cannot run on the new schema. Pruning
-    first keeps this idempotent: a crash before the receipt update repeats the
-    same removal, and a crash after it leaves nothing bootable behind."""
+    """Remove retained generations that could not run after the update: on
+    the candidate's database schema (`rehearse_database`), or from an entry
+    its installer renames (`stranded_generations`). Pruning first keeps this
+    idempotent: a crash before the receipt update repeats the same removal,
+    and a crash after it leaves nothing bootable behind."""
     if not rows:
         return
     source = current()['system_generation']
@@ -405,7 +407,33 @@ def retire_generations(rows):
     known = load(KNOWN)
     save(KNOWN, {'schema': known['schema'],
                  'generations': [row for row in known['generations'] if row['system_generation'] not in retired]})
-    print('Retired generations that cannot run on the candidate schema: ' + ', '.join(sorted(retired)), flush=True)
+    print('Retired generations that could not run after this update: ' + ', '.join(sorted(retired)), flush=True)
+
+
+# The first release whose start-up code finds its boot entry under NixOS
+# 26.11's names too (R1, commit fabe5ce). An older release reads only
+# `nixos-generation-N.conf`: started from an entry a 26.11 installer renamed,
+# its start-up checks fail and the Nest service, web server and SSH never
+# start. Development releases count by their number (0.2.207-dev.1 is 0.2.207).
+ENTRY_NAME_READERS = (0, 2, 207)
+RELEASE_NUMBER = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:[-+][0-9A-Za-z.+-]*)?')
+
+
+def reads_entry_names(row):
+    """Whether a retained generation's release starts from any entry name.
+    A row that does not say its release cannot vouch for it."""
+    release = row.get('release')
+    release_id = release.get('release_id') if isinstance(release, dict) else None
+    match = RELEASE_NUMBER.fullmatch(release_id) if isinstance(release_id, str) else None
+    return bool(match) and tuple(int(part) for part in match.groups()) >= ENTRY_NAME_READERS
+
+
+def stranded_generations(rows, booted):
+    """Retained generations, other than the booted one, that a renamed boot
+    entry would leave unable to start their services. They leave the boot
+    menu: a generation is kept only where it boots. The previous release
+    (the update's source, R1 or later: release/minimum-source-release) stays."""
+    return [row for row in rows if row['system_generation'] != booted and not reads_entry_names(row)]
 
 
 class BootPartitionFull(ValueError):
@@ -657,7 +685,13 @@ def activate(prepared):
             # stay, so no generation leaves the boot menu for it.
             report_contact_wait(prepared)
             return
-        retire_generations(prepared['retire_generations'])
+        # Before the candidate's installer renames their entries, the
+        # generations whose release could not start from the new names go.
+        retire = list(prepared['retire_generations'])
+        retiring = {row['system_generation'] for row in retire}
+        retire += [row for row in stranded_generations(load(KNOWN)['generations'], current()['system_generation'])
+                   if row['system_generation'] not in retiring]
+        retire_generations(retire)
     except Exception as error:
         (ROOTS / ('pending-' + attempt)).unlink(missing_ok=True)
         reason = 'insufficient_esp_space' if isinstance(error, BootPartitionFull) else 'closure_import_failed'
@@ -879,10 +913,15 @@ def await_health(pxe_required=True):
 
 
 def retain(receipt, installed):
+    """The committed generation and the two before it stay. A retained
+    generation whose release cannot start from a renamed entry goes too: the
+    update's source may be older code that kept it (0.2.211 kept 0.2.205)."""
     rows = load(KNOWN)['generations']
     selected = known_good(current(), installed)
     rows = [selected] + [row for row in rows if row['system_generation'] != selected['system_generation']]
-    keep, obsolete = rows[:3], rows[3:]
+    stranded = stranded_generations(rows, selected['system_generation'])
+    rows = [row for row in rows if row not in stranded]
+    keep, obsolete = rows[:3], rows[3:] + stranded
     save(KNOWN, {'schema': 'tiaris.nest.known-good-system.v3', 'generations': keep})
     for row in keep:
         pin(row['system_toplevel'], 'good-' + row['system_generation'])

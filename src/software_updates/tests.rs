@@ -174,15 +174,23 @@ async fn evaluate(fake: &FakeNix) -> Result<DetectedOutcome> {
 }
 
 async fn evaluate_with(fake: &FakeNix, keep_root: bool) -> Result<DetectedOutcome> {
+    evaluate_at(fake, &RELEASE_PIN, keep_root).await
+}
+
+/// The check of `COMMIT` against `pin`.
+async fn evaluate_at(fake: &FakeNix, pin: &ReleasePin, keep_root: bool) -> Result<DetectedOutcome> {
     let metadata = FlakeMetadata {
         path: "/nix/store/ydk30pf7qngrw0ws113m9p005p681rxy-source".to_string(),
         last_modified: 1_793_294_725,
         nar_hash: NAR_HASH.to_string(),
     };
     let work = fake.root.join("evaluation");
+    // A fake checked twice starts from a clean work folder each time.
+    let _ = std::fs::remove_dir_all(&work);
     create_private_dir(&work).unwrap();
     let outcome = evaluate_commit_in(
         &fake.config,
+        pin,
         COMMIT,
         &metadata,
         "tarball+file:///usr/share/tiaris-nest/manage-source/0000000000000000000000000000000000000000.tar",
@@ -270,6 +278,133 @@ async fn a_commit_of_another_nixos_release_is_never_recorded() {
     let fake = fake_nix("release", Some(evaluated_release("99.11")), &[]);
     let error = evaluate(&fake).await.unwrap_err().to_string();
     assert!(error.contains("does not cross releases"), "{error}");
+}
+
+#[tokio::test]
+async fn a_commit_of_the_earlier_release_is_checked_against_its_own_pin() {
+    // During a move a refused commit of the earlier release is checked
+    // against that release's pin, and only there.
+    let Some(earlier) = release_pin::release_pins().find(|pin| pin.release != RELEASE_PIN.release)
+    else {
+        return;
+    };
+    let fake = fake_nix(
+        "earlier-release",
+        Some(evaluated_release(earlier.release)),
+        &[AGENT_DRV, INITRD_DRV],
+    );
+    let root = fake.root.clone();
+    assert_eq!(
+        evaluate_at(&fake, earlier, true).await.unwrap(),
+        DetectedOutcome::ready("6.18.59".to_string())
+    );
+    let error = evaluate_at(&fake, &RELEASE_PIN, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(error.contains("does not cross releases"), "{error}");
+}
+
+/// A Blueprint job this Nest finished with `error_kind`.
+async fn finished_job(pool: &SqlitePool, commit: &str, blueprint: bool, error_kind: &str) {
+    let mut spec = json!({"nixpkgs_commit": commit});
+    if blueprint {
+        spec["build_input"] = json!({"kind": "blueprint"});
+    }
+    sqlx::query(
+        "INSERT INTO nest_build_jobs (requested_artifact_type, build_spec, cache_metadata, status, created_at, updated_at)
+         VALUES ('nixos_closure', ?, ?, 'failed', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+    )
+    .bind(spec.to_string())
+    .bind(json!({"error_kind": error_kind}).to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_replacement_nest_checks_the_commits_it_refused_itself() {
+    // A school released Blueprints on commits its earlier Nest found ready.
+    // This Nest has no record of them and refused their builds.
+    let stores = stores("refused").await;
+    let (pool, data) = (&stores.pool, stores.data.as_path());
+    let commit = |digit: char| digit.to_string().repeat(40);
+    let (first, newest, ready, held_back, unfinished, unrecoverable, retry) = (
+        commit('1'),
+        commit('2'),
+        commit('3'),
+        commit('4'),
+        commit('5'),
+        commit('6'),
+        commit('7'),
+    );
+    finished_job(pool, &first, true, "target_not_allowed").await;
+    // Refused builds that are no Blueprint's, or failed for another reason.
+    finished_job(pool, &commit('8'), false, "target_not_allowed").await;
+    finished_job(pool, &commit('9'), true, "nix_build_failed").await;
+    // The release pins build without a check.
+    for pin in release_pin::release_pins() {
+        finished_job(pool, pin.commit, true, "target_not_allowed").await;
+    }
+    // Verdicts of this Nest that stand, and one whose check did not finish
+    // two days ago.
+    for (refused, outcome) in [
+        (&ready, ready_outcome()),
+        (&held_back, blocked_outcome()),
+        (
+            &unfinished,
+            DetectedOutcome::blocked(String::new(), REASON_PROVENANCE_UNVERIFIED, Vec::new()),
+        ),
+    ] {
+        store_detected(
+            pool,
+            data,
+            refused,
+            &release_pin::channel(),
+            &metadata(1_793_294_725),
+            &outcome,
+        )
+        .await
+        .unwrap();
+        finished_job(pool, refused, true, "target_not_allowed").await;
+    }
+    let two_days_ago =
+        (Utc::now() - chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    tamper(data, &unfinished, |record| {
+        record["detected_at"] = json!(two_days_ago)
+    });
+    // On no pin's channel an hour ago; a day ago.
+    finished_job(pool, &unrecoverable, true, "target_not_allowed").await;
+    finished_job(pool, &retry, true, "target_not_allowed").await;
+    // Refused again: the most recent refusal counts.
+    finished_job(pool, &newest, true, "target_not_allowed").await;
+    finished_job(pool, &first, true, "target_not_allowed").await;
+
+    let mut config = AppConfig::default();
+    config.build.targets = vec![crate::config::governed_blueprint_build_target()];
+    config.paths.data_dir = data.to_path_buf();
+    let state = AppState::new(config, pool.clone());
+    let now = Utc::now();
+    let looked_at = HashMap::from([
+        (unrecoverable.clone(), now - chrono::Duration::hours(1)),
+        (retry.clone(), now - chrono::Duration::hours(25)),
+    ]);
+    let checked = commits_to_recover(&state, &looked_at, now).await.unwrap();
+    assert_eq!(
+        checked
+            .iter()
+            .map(|(commit, _)| commit.as_str())
+            .collect::<Vec<_>>(),
+        [
+            first.as_str(),
+            newest.as_str(),
+            retry.as_str(),
+            unfinished.as_str()
+        ]
+    );
+    // A record whose check did not finish keeps its narHash for the fetch.
+    assert_eq!(checked[3].1.as_ref().unwrap().nar_hash, NAR_HASH);
 }
 
 #[test]
@@ -788,7 +923,9 @@ fn the_check_flake_evaluates_only_the_shipped_tiaris_source_and_nixpkgs() {
 /// commit (minutes, a few GiB of narinfo traffic). Set `TIARIS_SOFTWARE_UPDATE_COMMIT`,
 /// `TIARIS_SOFTWARE_UPDATE_MANAGE_SOURCE` (a `tarball+file://` Tiaris source)
 /// and optionally `TIARIS_SOFTWARE_UPDATE_NIX` (the Nest's Nix; 2.26 cannot
-/// read `builtins.path` sources in an isolated dry run).
+/// read `builtins.path` sources in an isolated dry run) and
+/// `TIARIS_SOFTWARE_UPDATE_RELEASE` (a release pin's NixOS release, such as
+/// the earlier release's during a move; else this Nest's own).
 #[tokio::test]
 #[ignore]
 async fn real_channel_commit_evaluation() {
@@ -806,7 +943,12 @@ async fn real_channel_commit_evaluation() {
     eprintln!("metadata: {metadata:?}");
     let work = config.build.work_dir.join("evaluation");
     create_private_dir(&work).unwrap();
-    let outcome = evaluate_commit_in(&config, &commit, &metadata, &manage, &work)
+    let release = std::env::var("TIARIS_SOFTWARE_UPDATE_RELEASE")
+        .unwrap_or_else(|_| RELEASE_PIN.release.to_string());
+    let pin = release_pin::release_pins()
+        .find(|pin| pin.release == release)
+        .unwrap();
+    let outcome = evaluate_commit_in(&config, pin, &commit, &metadata, &manage, &work)
         .await
         .unwrap();
     let _ = std::fs::remove_dir_all(&config.build.work_dir);
@@ -1151,18 +1293,20 @@ async fn only_an_updated_nest_looks_at_the_channel_when_it_starts() {
     assert!(updated_nest_has_not_looked(data).await);
 }
 
-/// Provenance of a real commit through the GitHub API. Not part of CI.
-/// Set `TIARIS_SOFTWARE_UPDATE_COMMIT` (and optionally `..._CHANNEL`).
+/// Provenance of a real commit through the GitHub API, against every
+/// release pin. Not part of CI. Set `TIARIS_SOFTWARE_UPDATE_COMMIT`.
 #[tokio::test]
 #[ignore]
 async fn real_commit_provenance() {
     let commit = std::env::var("TIARIS_SOFTWARE_UPDATE_COMMIT").unwrap();
-    let channel =
-        std::env::var("TIARIS_SOFTWARE_UPDATE_CHANNEL").unwrap_or_else(|_| release_pin::channel());
-    eprintln!(
-        "provenance: {:?}",
-        verify_provenance(&channel, &commit).await
-    );
+    for pin in release_pin::release_pins() {
+        eprintln!(
+            "provenance at {} ({}): {:?}",
+            pin.commit,
+            pin.channel(),
+            verify_provenance(pin, &commit).await
+        );
+    }
 }
 
 #[tokio::test]
