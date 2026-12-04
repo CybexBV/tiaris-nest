@@ -14,11 +14,15 @@
 # starts. boot-entry-harness.py runs the update code, pre-r1-start.py the
 # start-up step of 0.2.205.
 #
-# Retirement is made hard on purpose: generation 1 has lost its record (as
+# Before the commit a sweep only hides generation 1: the candidate fails,
+# and R1's own rollback restores records that still name it, whole. Then
+# retirement is made hard on purpose: generation 1 has lost its record (as
 # older code's cut-off cleanup could leave it), so only the release its
-# system installs says what it is; the candidate's first start fails to
-# delete it, and the commit's retirement is cut off by a power cut. The next
-# start finishes it.
+# system installs says what it is; the sweep after the commit fails to
+# delete it, and the next is cut off by a power cut right after its profile
+# link went. The next start finishes it from the sweep's journal, store root
+# too. (Between R1's arming and the candidate's first sweep the renamed
+# entry is on the menu: code already installed does that, nothing here can.)
 #
 #   nix-build nixos-appliance/tests/pre-r1-generation-vm.nix -A driver
 { nixpkgs ? builtins.fetchTarball {
@@ -161,38 +165,69 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, lib, ... }: {
         assert recovered["status"][:2] == ["rolled_back", "boot_fallback"], recovered
         assert recovered["known"] == ["2", "1"], recovered
 
+    with subtest("before the commit a sweep only hides 0.2.205; R1's rollback finds it whole"):
+        harness("arm", systems["cross"], "--release", "0.2.213", "--older")
+        restart()
+        assert variant() == "cross", variant()
+        started = harness("recover", "--release", "0.2.213")
+        assert started["status"][:2] == ["health_checking", "booted_candidate"], started
+        hidden = harness("sweep", "--release", "0.2.213")
+        assert hidden["generations"] == [1, 2, 3], hidden
+        assert "1" not in [row[1] for row in hidden["entries"]], hidden
+        assert hidden["known"] == ["2", "1"], hidden
+        status, output = machine.execute(harness_command + " commit --release 0.2.213 --unhealthy 2>&1")
+        print(output)
+        assert status != 0 and "rollback_pending" in harness("state")["status"], output
+        restart()
+        assert variant() == "r1", variant()
+        back = harness("recover", "--older")
+        assert back["status"][:2] == ["rolled_back", "boot_fallback"], back
+        # The records R1 sealed name generations that are all still there.
+        assert back["known"] == ["2", "1"], back
+        assert back["generations"] == [1, 2], back
+        assert "1" not in [row[1] for row in back["entries"]], back
+
     with subtest("0.2.205 loses its record; its system still says what it is"):
         forgotten = harness("forget", "1")
         assert forgotten["known"] == ["2"], forgotten
         assert forgotten["generations"] == [1, 2], forgotten
+        assert "good-1" in forgotten["roots"], forgotten
 
-    with subtest("R1 arms the crossing again; the candidate's first start cannot delete 0.2.205 yet"):
+    with subtest("R1 arms the crossing again; the candidate commits, a failing sweep waits"):
         harness("arm", systems["cross"], "--release", "0.2.213", "--older")
         restart()
         assert variant() == "cross", variant()
-        # A failure here must not stop the start: the Nest's services wait for it.
-        output = machine.succeed(harness_command + " recover --release 0.2.213 --fail-retire 2>&1")
-        print(output)
-        assert "Retiring generations that cannot start waits for the next start" in output, output
-        started = harness("state")
+        started = harness("recover", "--release", "0.2.213")
         assert started["status"][:2] == ["health_checking", "booted_candidate"], started
-        assert started["generations"] == [1, 2, 3], started
+        committed = harness("commit", "--release", "0.2.213")
+        assert committed["status"][:2] == ["succeeded", "committed"], committed
+        assert committed["generations"] == [1, 2, 3], committed
+        output = machine.succeed(harness_command + " sweep --release 0.2.213 --fail-retire 2>&1")
+        print(output)
+        assert "Retiring generations that cannot start waits for the next pass" in output, output
+        assert harness("state")["generations"] == [1, 2, 3]
 
-    with subtest("the commit's retirement is cut off after the profile generation went"):
-        status, output = machine.execute(harness_command + " commit --release 0.2.213 --cut-retire 2>&1")
+    with subtest("the sweep is cut off after the profile generation went"):
+        status, output = machine.execute(harness_command + " sweep --release 0.2.213 --cut-retire 2>&1")
         print(output)
         assert status != 0 and "PowerCut" in output, output
         cut = harness("state")
         assert cut["status"][:2] == ["succeeded", "committed"], cut
         assert cut["generations"] == [2, 3], cut
-        # The renamed entry of generation 1 is still on the ESP.
+        # Nothing but the journal says what generation 1 was: its record went
+        # earlier, its profile link now. Its root and renamed entry remain.
+        assert cut["retiring"] == ["1"], cut
+        assert "good-1" in cut["roots"], cut
         assert "1" in [row[1] for row in cut["entries"]], cut
 
     with subtest("the next start finishes it, and 0.2.205 leaves the boot menu"):
         restart()
         assert variant() == "cross", variant()
-        committed = harness("recover", "--release", "0.2.213")
+        harness("recover", "--release", "0.2.213")
+        committed = harness("sweep", "--release", "0.2.213")
         assert committed["status"][:2] == ["succeeded", "committed"], committed
+        assert committed["retiring"] == [], committed
+        assert "good-1" not in committed["roots"], committed
         assert committed["known"] == ["3", "2"], committed
         assert committed["generations"] == [2, 3], committed
         assert sorted(row[1] for row in committed["entries"]) == ["2", "3"], committed

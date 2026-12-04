@@ -577,19 +577,36 @@ of generations that are gone are removed under either name. Releases before R1
 (0.2.207) read only `nixos-generation-N.conf`: started from a renamed entry their
 start-up checks fail and the Nest service, web server and SSH never start. So a
 retained generation of such a release leaves the boot menu, as a release whose
-database is incompatible does: when an update is armed, before the installer
-runs; at every start, the candidate's first one too, for one that older update
-code armed (0.2.205 -> 0.2.211 -> 0.2.213 kept all three); and after every
-commit. Each pass deletes the profile generation and its entries before the
-record, so a power cut or a failed deletion leaves the record for the next pass,
-and a generation without a record is known by the release its system's
-activation installs (`/usr/share/tiaris-nest/appliance-release.json`); entries of
-generations that are gone go as well. A failed pass at start never stops the
-Nest's services. The running, committed, source and candidate generations are
-never retired; the source, R1 or later (`release/minimum-source-release`), stays
+database is incompatible does: when this code arms an update, before the
+installer runs; and between updates, in its own unit
+(`tiaris-nest-generation-sweep`) after every start's commit step, after every
+commit and with the daily collection. That unit is optional upkeep: nothing
+requires it or waits for it, so a slow EFI partition never holds back SSH, nginx
+or the Nest service, and it gives up after waiting ten minutes for the
+maintenance lock. While an update is open (armed or being armed) a pass only
+removes the generation's entries and leaves it otherwise whole: if the candidate
+fails, its source restores the records it sealed, and older update code (0.2.213
+and before) restores them as they were, so they must still name what exists.
+Between updates a pass first writes the generation and its toplevel to
+`control/retiring-generations.json`, then deletes the profile generation, its
+store root (only when it still roots that toplevel) and its entries, and the
+record last; a power cut or a failed deletion leaves the journal and the record
+for the next pass. A generation without a record is known by the release its
+system's activation installs (`/usr/share/tiaris-nest/appliance-release.json`);
+entries of generations that are gone, and records of generations that are gone,
+go as well. The running, committed, source and candidate generations are never
+retired; the source, R1 or later (`release/minimum-source-release`), stays
 the way back. Nothing picks a retained generation by itself: the EFI default is
 always the running or committed generation, and a rollback goes to the update's
 source.
+
+What this code cannot change: an update that 0.2.213 or older arms runs that
+release's code and NixOS 26.11's installer, which writes a renamed entry for a
+retained 0.2.205 generation again. From that arming until the candidate commits
+and its sweep runs, that entry is on the boot menu; picked by hand, it starts a
+Nest without its services or SSH. If the candidate fails, the source keeps
+running the older code, which never sweeps: the entry stays on its menu until an
+update with this code commits.
 
 Fsync preparation intent before any profile/ESP mutation, copy the source's entry
 to `loader/entries/tiaris-nest-source.conf` (a name no NixOS installer removes) and
