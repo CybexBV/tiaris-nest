@@ -8,6 +8,8 @@
   # A generation before R1 kept across the rename, with 0.2.205's start-up code.
   preR1Generation = import ./pre-r1-generation-vm.nix { nixpkgsNext = nixpkgs; };
   daemonPath = import ./daemon-path-vm.nix { inherit nixpkgs; };
+  # A power cut left Nix's fetcher cache damaged: the start-up unit removes it.
+  nixCacheCheck = import ./nix-cache-check-vm.nix { inherit nixpkgs; };
   sshPolicy = import ./ssh-policy-vm.nix { inherit nixpkgs common; };
   firstBoot = import ./first-boot-vm.nix { inherit nixpkgs common; };
   installPermissions = import ./install-permissions-vm.nix { inherit nixpkgs common; };

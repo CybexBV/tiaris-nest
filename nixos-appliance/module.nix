@@ -28,6 +28,29 @@ let
     description = "Tiaris Nest ${name}";
     serviceConfig = { Type = "oneshot"; ExecStart = command name; UMask = "0077"; };
   } // baseUnit;
+  # Nix writes its fetcher and evaluation caches without waiting for the disk
+  # (SQLite `synchronous = off`). A power cut can leave one that is no longer
+  # a database, and then every Nix call of the daemon fails in a second
+  # ("file is not a database"): no Blueprint builds until someone empties the
+  # cache (install journey, 4 December 2026). At every start this removes each
+  # cache database SQLite itself finds damaged, with its journal files; an
+  # intact one stays, since the fetcher cache saves fetching Nixpkgs again.
+  # Links are never followed. It never fails: a cache must not stop the Nest.
+  nixCacheCheck = pkgs.writeShellScript "tiaris-nest-nix-cache-check" ''
+    set -u
+    dir=$1
+    [ -d "$dir" ] && [ ! -L "$dir" ] || exit 0
+    ${pkgs.findutils}/bin/find "$dir" -mindepth 1 -maxdepth 2 -type f -name '*.sqlite' -print0 |
+      while IFS= read -r -d "" db; do
+        result=$(${lib.getBin pkgs.sqlite}/bin/sqlite3 -bail "file:$db?mode=ro" 'pragma quick_check;' 2>&1)
+        status=$?
+        if [ "$status" != 0 ] || [ "$result" != ok ]; then
+          echo "removing the damaged Nix cache database $db: $(printf '%s' "$result" | ${pkgs.coreutils}/bin/head -c 300)"
+          ${pkgs.coreutils}/bin/rm -f -- "$db" "$db-journal" "$db-wal" "$db-shm"
+        fi
+      done
+    exit 0
+  '';
   # The manifest's store paths carry their string context, so the file itself
   # references every seed and cannot ship without them.
   seedManifest = pkgs.writeText "tiaris-nest-workstation-cache-seeds.json" (builtins.toJSON cfg.workstationCacheSeedManifest);
@@ -282,6 +305,15 @@ in {
         # tty1 kiosk. Preserved across restarts so a stopped daemon leaves a
         # visibly stale status instead of an apparent first boot.
         RuntimeDirectory = "tiaris-nest"; RuntimeDirectoryMode = "0755"; RuntimeDirectoryPreserve = "yes"; };
+    };
+    # Before the daemon's first Nix call of a boot; once per boot.
+    systemd.services.tiaris-nest-nix-cache-check = {
+      description = "Remove Nix cache databases a power cut damaged";
+      wantedBy = [ "tiaris-nest.service" ]; before = [ "tiaris-nest.service" ]; after = [ "local-fs.target" "systemd-tmpfiles-setup.service" ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; User = "tiaris-nest"; Group = "tiaris-nest"; UMask = "0077"; TimeoutStartSec = "5min";
+        # The daemon's cache as its own user (SQLite may write beside a file it
+        # opens), root's as root.
+        ExecStart = [ "${nixCacheCheck} /var/cache/tiaris-nest/agent/cache/nix" "+${nixCacheCheck} /root/.cache/nix" ]; };
     };
     systemd.services.tiaris-nest-pxe = {
       wantedBy = [ "multi-user.target" ]; after = [ "tiaris-nest.service" ]; wants = [ "tiaris-nest.service" ];
