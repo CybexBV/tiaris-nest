@@ -19,12 +19,15 @@ To check the next NixOS release before the pin moves, pass `default.nix` the
 argument `nixpkgsCheckRevision` (a full nixpkgs commit): the system, ISO and VM
 tests then evaluate and build at that commit. The pinned Tiaris source must name
 the same commit in `deploy/nixos/nest-nixpkgs-pin.nix`. Release builds never set it.
-The initial pin is NixOS 26.05, revision
-`74cc63f702f7d60a557e152a57b40fb1fd0f72ac`. Use that release's default LTS kernel,
-redistributable firmware and Intel/AMD microcode. Record actual kernel, firmware,
-microcode, Nix, Nest and systemd-boot versions in the closure manifest.
-Initial evaluated versions are kernel `6.18.38`, Nix `2.34.7` and systemd-boot
-`260.2`; stable OS release is `26.05` despite `lib.version=26.05pre-git`.
+The pin is NixOS 26.11, revision
+`ddb397fda8b255035d717e1d2b9170f57a8edfc7` (before December 2026: 26.05,
+`74cc63f702f7d60a557e152a57b40fb1fd0f72ac`, still in `previous`). Use that release's
+default LTS kernel, redistributable firmware and Intel/AMD microcode. Record actual
+kernel, firmware, microcode, Nix, Nest and systemd-boot versions in the closure
+manifest. Evaluated versions at the pin are kernel `6.18.66`, linux-firmware
+`20261124`, Nix `2.35.6` and systemd-boot `262.2` (26.05: `6.18.38`, `2.34.7`,
+`260.2`); the release is `pin.release`, which the build asserts equals
+`lib.trivial.release`.
 
 The non-flake entrypoint `default.nix` exposes the installed system
 toplevel, local closure cache/manifest, installer ISO and NixOS VM tests. Build
