@@ -56,6 +56,16 @@ class Machine:
         (toplevel / 'scheme').write_text(scheme)
         return str(toplevel)
 
+    def label(self, toplevel, release):
+        """Give a system the release its activation installs, as module.nix
+        writes it (tiaris-nest-public-assets)."""
+        inputs = self.store / (hashlib.sha256(release.encode()).hexdigest()[:32] + '-nest-system-inputs.json')
+        inputs.write_text(json.dumps({'schema': 'tiaris.nest.system-inputs.v3', 'release_id': release}))
+        (Path(toplevel) / 'activate').write_text(
+            '#!/bin/sh\ninstall -d -m0755 /usr/share/tiaris-nest\n'
+            f'install -m0444 {inputs} /usr/share/tiaris-nest/appliance-release.json\n'
+            f'install -m0444 {inputs} /usr/share/tiaris-nest/system-identity.json\n')
+
     def generations(self):
         return sorted(int(link.name.split('-')[1]) for link in self.profiles.glob('system-*-link'))
 
@@ -464,6 +474,131 @@ class AcrossTheRename(unittest.TestCase):
         self.assertEqual(machine.generations(), [5])
         self.assertEqual([row['system_generation'] for row in self.read_control('known')['generations']], ['5'])
         self.assertEqual(self.offered(), {'5'})
+
+    def arm_with_older_code(self, toplevel):
+        """What R1 or R3 does when it arms the crossing: it keeps every
+        retained generation and never sweeps."""
+        with patch.object(update, 'reads_entry_names', lambda row: True), \
+                patch.object(update, 'sweep_stranded', lambda: None):
+            self.arm(toplevel)
+
+    def known(self):
+        return [row['system_generation'] for row in self.read_control('known')['generations']]
+
+    def test_the_candidates_first_start_retires_what_older_update_code_kept(self):
+        machine = self.machine
+        self.keep_a_release_before_r1()
+        self.systems[6] = machine.system('g6', '26.11')
+        self.arm_with_older_code(self.systems[6])
+        self.assertEqual(self.offered(), {'4', '5', '6'})
+        # The candidate's own start-up step, before the Nest's services.
+        self.assertEqual(machine.start(), self.entry_of(6))
+        update.recover_boot()
+        self.assertEqual(self.statuses[-1], ('health_checking', 'booted_candidate'))
+        self.assertEqual(machine.generations(), [5, 6])
+        self.assertEqual(self.offered(), {'5', '6'})
+        self.assertEqual(self.known(), ['5'])
+        # The update goes on; the way back stays R1.
+        self.assertTrue(self.control.joinpath('pending').exists())
+        update.commit()
+        self.assertEqual(self.statuses[-1], ('succeeded', 'committed'))
+        self.assertEqual(self.known(), ['6', '5'])
+        self.assertEqual(self.offered(), {'5', '6'})
+
+    def test_retirement_never_touches_the_running_source_or_candidate(self):
+        machine = self.machine
+        self.keep_a_release_before_r1()
+        self.systems[6] = machine.system('g6', '26.11')
+        self.arm_with_older_code(self.systems[6])
+        machine.start()
+        # Even records that say otherwise cannot take them away.
+        known = self.read_control('known')
+        for row in known['generations']:
+            row['release'] = {**row['release'], 'release_id': '0.2.100'}
+        self.save('known', known)
+        update.recover_boot()
+        self.assertEqual(machine.generations(), [5, 6])
+        self.assertEqual(self.known(), ['5'])
+        self.assertEqual(update.protected_generations(), {'5', '6'})
+
+    def test_a_deletion_error_at_the_commit_waits_for_the_next_start(self):
+        machine = self.machine
+        self.keep_a_release_before_r1()
+        self.systems[6] = machine.system('g6', '26.11')
+        self.arm_with_older_code(self.systems[6])
+        self.assertEqual(machine.start(), self.entry_of(6))
+        plain = machine.run
+        def failing(*command, **kwargs):
+            if '--delete-generations' in command:
+                raise OSError('profile lock busy')
+            return plain(*command, **kwargs)
+        with patch.object(update, 'run', failing):
+            update.commit()
+        self.assertEqual(self.statuses[-1], ('succeeded', 'committed'))
+        # Still recorded, so it is not lost: the record goes last.
+        self.assertEqual(self.known(), ['6', '5', '4'])
+        self.assertEqual(self.offered(), {'4', '5', '6'})
+        self.assertEqual(machine.start(), self.entry_of(6))
+        update.recover_boot()
+        self.assertEqual(machine.generations(), [5, 6])
+        self.assertEqual(self.known(), ['6', '5'])
+        self.assertEqual(self.offered(), {'5', '6'})
+
+    def test_a_power_cut_in_the_commits_retirement_is_finished_by_the_next_start(self):
+        machine = self.machine
+        self.keep_a_release_before_r1()
+        self.systems[6] = machine.system('g6', '26.11')
+        self.arm_with_older_code(self.systems[6])
+        self.assertEqual(machine.start(), self.entry_of(6))
+        plain = machine.run
+        def cut(*command, **kwargs):
+            result = plain(*command, **kwargs)
+            if '--delete-generations' in command:
+                raise PowerCut()
+            return result
+        with patch.object(update, 'run', cut), self.assertRaises(PowerCut):
+            update.commit()
+        self.assertEqual(self.statuses[-1], ('succeeded', 'committed'))
+        # The profile generation went; its renamed entry and record stayed.
+        self.assertEqual(machine.generations(), [5, 6])
+        self.assertIn('4', {row['generation'] for row in state.boot_entries()})
+        self.assertEqual(self.known(), ['6', '5', '4'])
+        self.assertEqual(machine.start(), self.entry_of(6))
+        update.recover_boot()
+        self.assertEqual(self.offered(), {'5', '6'})
+        self.assertEqual(self.known(), ['6', '5'])
+
+    def test_an_entry_left_without_generation_or_record_goes_at_the_next_start(self):
+        # What a cut in older code's cleanup leaves: the record went first.
+        machine = self.machine
+        self.keep_a_release_before_r1()
+        self.systems[6] = machine.system('g6', '26.11')
+        self.arm_with_older_code(self.systems[6])
+        machine.start()
+        update.commit()
+        machine.link(5).unlink()
+        self.save('known', {**self.read_control('known'), 'generations': self.read_control('known')['generations'][:1]})
+        self.assertIn('5', {row['generation'] for row in state.boot_entries()})
+        update.recover_boot()
+        self.assertEqual(self.offered(), {'6'})
+
+    def test_a_generation_without_a_record_is_known_by_the_release_its_system_installs(self):
+        machine = self.machine
+        # Generation 3 runs 0.2.205, generation 4 R1: neither has a record.
+        machine.label(self.systems[3], '0.2.205')
+        machine.label(self.systems[4], '0.2.211')
+        self.save('known', {**self.read_control('known'), 'generations': self.read_control('known')['generations'][:1]})
+        self.assertEqual(update.system_release(self.systems[3]), '0.2.205')
+        self.assertIsNone(update.system_release(self.systems[5]))
+        update.recover_boot()
+        self.assertEqual(machine.generations(), [4, 5])
+        self.assertEqual(self.offered(), {'4', '5'})
+        self.assertEqual(self.known(), ['5'])
+        # A system that does not say its release stays.
+        machine.label(self.systems[4], '0.2.205')
+        (Path(self.systems[4]) / 'activate').write_text('#!/bin/sh\n')
+        update.recover_boot()
+        self.assertEqual(machine.generations(), [4, 5])
 
     def test_a_release_reads_the_new_names_from_r1_on(self):
         for release, reads in (('0.2.205', False), ('0.2.206-dev.4', False), ('0.2.21', False), ('0.2.207', True),
