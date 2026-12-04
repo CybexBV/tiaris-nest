@@ -659,8 +659,10 @@ fn pending_request(state: &CheckState) -> Option<String> {
 /// How often refused commits are looked at without a new refusal: as often as
 /// Manage tries such a build again.
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// Refused commits looked at in one round, the most recently refused first.
-const MAX_REFUSED_COMMITS: i64 = 8;
+/// Refused commits checked in one round, the most recently refused first.
+const MAX_REFUSED_COMMITS: usize = 8;
+/// Refused commits read from the database at a time while looking for those.
+const REFUSED_COMMITS_PAGE: i64 = 32;
 
 /// A Blueprint job was refused at a commit this Nest neither pins nor found
 /// ready (`target_not_allowed`): look whether this Nest approves it itself.
@@ -697,9 +699,9 @@ async fn recover(state: AppState) {
     }
 }
 
-/// The commits of Blueprint jobs this Nest refused as not allowed, the most
-/// recently refused first.
-async fn refused_commits(db: &SqlitePool) -> Result<Vec<String>> {
+/// One page of the commits of Blueprint jobs this Nest refused as not
+/// allowed, the most recently refused first.
+async fn refused_commits(db: &SqlitePool, offset: i64) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar::<_, String>(
         "SELECT json_extract(build_spec, '$.nixpkgs_commit') AS commit_rev FROM nest_build_jobs
          WHERE json_valid(build_spec) AND json_valid(cache_metadata)
@@ -707,17 +709,20 @@ async fn refused_commits(db: &SqlitePool) -> Result<Vec<String>> {
            AND json_type(build_spec, '$.build_input') = 'object'
            AND json_extract(cache_metadata, '$.error_kind') = 'target_not_allowed'
          GROUP BY commit_rev
-         ORDER BY MAX(id) DESC
-         LIMIT ?",
+         ORDER BY MAX(id) DESC, commit_rev
+         LIMIT ? OFFSET ?",
     )
-    .bind(MAX_REFUSED_COMMITS)
+    .bind(REFUSED_COMMITS_PAGE)
+    .bind(offset)
     .fetch_all(db)
     .await?)
 }
 
-/// The refused commits to check: not a pin, with no verdict of this Nest
-/// that stands (`needs_evaluation`), and not found on any pin's channel in
-/// the last day.
+/// The refused commits to check, at most `MAX_REFUSED_COMMITS`: not a pin,
+/// with no verdict of this Nest that stands (`needs_evaluation`), and not
+/// found on any pin's channel in the last day. The verdicts live outside the
+/// database, so the refusals are read page by page until enough need a
+/// check: commits already settled never hide an older one that does not.
 async fn commits_to_recover(
     state: &AppState,
     unrecoverable: &HashMap<String, DateTime<Utc>>,
@@ -725,21 +730,34 @@ async fn commits_to_recover(
 ) -> Result<Vec<(String, Option<DetectedRow>)>> {
     let pins = crate::config::workstation_nixpkgs_commits(&state.config);
     let mut commits = Vec::new();
-    for commit in refused_commits(&state.db).await? {
-        if !valid_commit(&commit)
-            || pins.contains(&commit)
-            || unrecoverable
-                .get(&commit)
-                .is_some_and(|at| now - *at < RETRY_INTERVAL)
-        {
-            continue;
+    let mut offset = 0;
+    loop {
+        let page = refused_commits(&state.db, offset).await?;
+        let last_page = page.len() < REFUSED_COMMITS_PAGE as usize;
+        offset += REFUSED_COMMITS_PAGE;
+        for commit in page {
+            // A refusal between two pages may show a commit twice.
+            if !valid_commit(&commit)
+                || pins.contains(&commit)
+                || commits.iter().any(|(listed, _)| *listed == commit)
+                || unrecoverable
+                    .get(&commit)
+                    .is_some_and(|at| now - *at < RETRY_INTERVAL)
+            {
+                continue;
+            }
+            let existing = detected_row(&state.config.paths.data_dir, &commit).await?;
+            if needs_evaluation(existing.as_ref(), now) {
+                commits.push((commit, existing));
+                if commits.len() == MAX_REFUSED_COMMITS {
+                    return Ok(commits);
+                }
+            }
         }
-        let existing = detected_row(&state.config.paths.data_dir, &commit).await?;
-        if needs_evaluation(existing.as_ref(), now) {
-            commits.push((commit, existing));
+        if last_page {
+            return Ok(commits);
         }
     }
-    Ok(commits)
 }
 
 async fn recover_refused_commits(
