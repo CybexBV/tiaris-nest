@@ -78,6 +78,28 @@ pub fn cached_unpacked_nar_hash_if_present(verified: &VerifiedManageSource) -> O
         .and_then(|entry| entry.value.clone())
 }
 
+fn record_unpacked_nar_hash(key: (String, String), resolved: Option<String>, cancelled: bool) {
+    if resolved.is_none() && cancelled {
+        return;
+    }
+    let mut cache = unpacked_nar_hash_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if resolved.is_none() && cache.get(&key).is_some_and(|entry| entry.value.is_some()) {
+        return;
+    }
+    if cache.len() >= 32 {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        CachedNarHashEntry {
+            value: resolved,
+            cached_at: Instant::now(),
+        },
+    );
+}
+
 /// Resolve and cache the unpacked directory `narHash` (SRI sha256) of a verified
 /// `tarball+file://` source archive off the async runtime thread with a bounded
 /// timeout and failure cooldown. Failures are ignored so callers fall back to
@@ -97,12 +119,16 @@ pub async fn warm_unpacked_nar_hash(nix_binary: &str, verified: &VerifiedManageS
     let nix_binary = nix_binary.to_string();
     let url = verified.url.clone();
     let cancellation = crate::subprocess::current_cancellation();
+    let blocking_cancellation = cancellation.clone();
     let resolved = tokio::task::spawn_blocking(move || {
         let mut command = crate::nix_command::std_command(&nix_binary);
         command.args(["flake", "prefetch", "--json", &url]);
-        let output =
-            crate::subprocess::blocking_output(&mut command, PREFETCH_TIMEOUT, &cancellation)
-                .ok()?;
+        let output = crate::subprocess::blocking_output(
+            &mut command,
+            PREFETCH_TIMEOUT,
+            &blocking_cancellation,
+        )
+        .ok()?;
         if !output.status.success() {
             return None;
         }
@@ -116,19 +142,7 @@ pub async fn warm_unpacked_nar_hash(nix_binary: &str, verified: &VerifiedManageS
     .await
     .ok()
     .flatten();
-    let mut cache = unpacked_nar_hash_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 32 {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        CachedNarHashEntry {
-            value: resolved,
-            cached_at: Instant::now(),
-        },
-    );
+    record_unpacked_nar_hash(key, resolved, cancellation.is_cancelled());
 }
 
 pub fn normalize_url_template(value: &str, allow_private_fixture: bool) -> Result<String> {
@@ -481,5 +495,41 @@ mod tests {
         assert!(is_private_fixture_template(
             &normalize_url_template(private, true).unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_failing_prefetch_does_not_clobber_or_cooldown_cache() {
+        let verified = VerifiedManageSource {
+            url: "tarball+file:///tmp/tiaris-nest-nonexistent-prefetch-test.tar".to_string(),
+            sha256: "b".repeat(64),
+            size_bytes: 16,
+        };
+        let key = (verified.url.clone(), verified.sha256.clone());
+
+        // Pre-cancelled prefetch must not insert a 5-minute negative cooldown entry.
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        crate::subprocess::BUILD_CANCELLATION
+            .scope(cancelled, async {
+                warm_unpacked_nar_hash("/nonexistent/nix", &verified).await;
+            })
+            .await;
+        assert!(
+            !unpacked_nar_hash_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key),
+            "cancelled prefetch must not cache a negative cooldown"
+        );
+
+        // An existing valid narHash must never be overwritten with None by a racing failure.
+        let good = format!("sha256-{}", "A".repeat(43) + "=");
+        record_unpacked_nar_hash(key.clone(), Some(good.clone()), false);
+        record_unpacked_nar_hash(key.clone(), None, false);
+        assert_eq!(cached_unpacked_nar_hash_if_present(&verified), Some(good));
+        unpacked_nar_hash_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
     }
 }

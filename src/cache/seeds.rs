@@ -326,10 +326,11 @@ async fn unpublished(
     seeds: Vec<String>,
     public_key: &str,
 ) -> Result<Vec<String>> {
-    let _mutation_lock = super::acquire_cache_shared_lock(config).await?;
+    let mutation_lock = super::acquire_cache_shared_lock(config).await?;
     let cache_root = config.cache.root_dir.clone();
     let public_key = public_key.to_string();
     task::spawn_blocking(move || {
+        let _mutation_lock = mutation_lock;
         seeds
             .into_iter()
             .filter(|seed| {
@@ -351,17 +352,13 @@ async fn export_batch(
     closure_size_bytes: u64,
 ) -> Result<()> {
     let mutation_lock = super::acquire_cache_shared_lock(config).await?;
-    let _headroom = super::HeadroomReservation::reserve(
-        &config.cache.root_dir,
-        closure_size_bytes,
-        "Nest cache seed batch export",
-    )?;
     let quarantine_dir = config.paths.data_dir.join("cache-quarantine");
     let export_timeout = Duration::from_secs(config.build.timeout_seconds);
     let mut mutation_lock = super::copy_store_paths_to_cache_async(
         config,
         mutation_lock,
         store_paths.to_vec(),
+        closure_size_bytes,
         export_timeout,
         Default::default(),
     )
@@ -393,17 +390,13 @@ async fn export(
     closure_size_bytes: u64,
 ) -> Result<()> {
     let mutation_lock = super::acquire_cache_shared_lock(config).await?;
-    let _headroom = super::HeadroomReservation::reserve(
-        &config.cache.root_dir,
-        closure_size_bytes,
-        "Nest cache seed export",
-    )?;
     let quarantine_dir = config.paths.data_dir.join("cache-quarantine");
     let export_timeout = Duration::from_secs(config.build.timeout_seconds);
     let mutation_lock = super::copy_store_paths_to_cache_async(
         config,
         mutation_lock,
         vec![store_path.to_string()],
+        closure_size_bytes,
         export_timeout,
         Default::default(),
     )
