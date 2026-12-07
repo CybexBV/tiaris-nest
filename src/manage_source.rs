@@ -5,6 +5,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -52,49 +53,82 @@ fn verified_archive_cache() -> &'static Mutex<HashMap<VerifiedArchiveKey, String
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn unpacked_nar_hash_cache() -> &'static Mutex<HashMap<(String, String), String>> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+const PREFETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const PREFETCH_FAILURE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+
+struct CachedNarHashEntry {
+    value: Option<String>,
+    cached_at: Instant,
+}
+
+fn unpacked_nar_hash_cache() -> &'static Mutex<HashMap<(String, String), CachedNarHashEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), CachedNarHashEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Resolve and cache the unpacked directory `narHash` (SRI sha256) of a verified
-/// `tarball+file://` source archive so Nix flakes skip unpacking and re-hashing
-/// the tarball on subsequent cohort builds. Returns `None` if `nix` is absent
-/// or cannot prefetch, letting callers fall back to the plain URL.
-pub fn cached_unpacked_nar_hash(
-    nix_binary: &str,
-    verified: &VerifiedManageSource,
-) -> Option<String> {
+/// Non-blocking cache lookup of the unpacked `narHash` for a verified
+/// `tarball+file://` source archive. Call [`warm_unpacked_nar_hash`] in async
+/// context before command assembly so prefetching never blocks a Tokio worker.
+pub fn cached_unpacked_nar_hash_if_present(verified: &VerifiedManageSource) -> Option<String> {
     let key = (verified.url.clone(), verified.sha256.clone());
-    if let Some(existing) = unpacked_nar_hash_cache()
+    unpacked_nar_hash_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
-        .cloned()
+        .and_then(|entry| entry.value.clone())
+}
+
+/// Resolve and cache the unpacked directory `narHash` (SRI sha256) of a verified
+/// `tarball+file://` source archive off the async runtime thread with a bounded
+/// timeout and failure cooldown. Failures are ignored so callers fall back to
+/// the plain verified URL.
+pub async fn warm_unpacked_nar_hash(nix_binary: &str, verified: &VerifiedManageSource) {
+    let key = (verified.url.clone(), verified.sha256.clone());
     {
-        return Some(existing);
+        let cache = unpacked_nar_hash_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key) {
+            if entry.value.is_some() || entry.cached_at.elapsed() < PREFETCH_FAILURE_COOLDOWN {
+                return;
+            }
+        }
     }
-    let output = crate::nix_command::std_command(nix_binary)
-        .args(["flake", "prefetch", "--json", &verified.url])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let nar_hash = parsed
-        .get("hash")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| crate::build::valid_nar_hash(value))?
-        .to_string();
+    let nix_binary = nix_binary.to_string();
+    let url = verified.url.clone();
+    let cancellation = crate::subprocess::current_cancellation();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let mut command = crate::nix_command::std_command(&nix_binary);
+        command.args(["flake", "prefetch", "--json", &url]);
+        let output =
+            crate::subprocess::blocking_output(&mut command, PREFETCH_TIMEOUT, &cancellation)
+                .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        parsed
+            .get("hash")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| crate::build::valid_nar_hash(value))
+            .map(str::to_string)
+    })
+    .await
+    .ok()
+    .flatten();
     let mut cache = unpacked_nar_hash_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 32 {
         cache.clear();
     }
-    cache.insert(key, nar_hash.clone());
-    Some(nar_hash)
+    cache.insert(
+        key,
+        CachedNarHashEntry {
+            value: resolved,
+            cached_at: Instant::now(),
+        },
+    );
 }
 
 pub fn normalize_url_template(value: &str, allow_private_fixture: bool) -> Result<String> {

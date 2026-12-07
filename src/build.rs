@@ -694,6 +694,23 @@ async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
         )
         .await;
     }
+    if let Some(revision) = spec
+        .build_input
+        .as_ref()
+        .filter(|input| input.kind == INSTALLER_TARGET_BUILD_INPUT_KIND)
+        .and_then(|input| input.manage_source_revision.as_deref())
+        .map(str::to_string)
+    {
+        let template = state.config.build.manage_source_url_template.clone();
+        let allow_private = state.config.workstation_netboot.allow_private_release_urls;
+        if let Ok(Ok(verified)) = tokio::task::spawn_blocking(move || {
+            manage_source::verify_revision(&template, &revision, allow_private)
+        })
+        .await
+        {
+            manage_source::warm_unpacked_nar_hash(&state.config.build.nix_binary, &verified).await;
+        }
+    }
     let command = nix_build_command_with_nixpkgs_nar_hash(
         &state.config,
         &target,
@@ -2476,8 +2493,7 @@ fn blueprint_nix_build_command_with_nixpkgs_nar_hash(
             config.workstation_netboot.allow_private_release_urls,
         )
         .context("verify packaged Tiaris source for installer target")?;
-        let url = match manage_source::cached_unpacked_nar_hash(&config.build.nix_binary, &verified)
-        {
+        let url = match manage_source::cached_unpacked_nar_hash_if_present(&verified) {
             Some(nar_hash) => format!(
                 "{}?narHash={}",
                 verified.url,
