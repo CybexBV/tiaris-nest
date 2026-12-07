@@ -1706,6 +1706,7 @@ async fn evaluate_commit_in(
     // tested with: the Tiaris packages, the initrd, generated configuration.
     // Only work beyond that holds the commit back.
     let pin_cache_key = (
+        config.build.nix_binary.clone(),
         pin.commit.to_string(),
         manage_source_url.to_string(),
         references.clone(),
@@ -1798,7 +1799,7 @@ async fn evaluate_commit_in(
 }
 
 /// The shipped reference Blueprints (`deploy/nixos/reference-blueprints/<name>`).
-type PinRolesKey = (String, String, Vec<String>);
+type PinRolesKey = (String, String, String, Vec<String>);
 type PinRolesCache = std::collections::HashMap<PinRolesKey, BTreeSet<String>>;
 
 fn cached_pin_roles_map() -> &'static std::sync::Mutex<PinRolesCache> {

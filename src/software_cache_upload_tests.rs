@@ -897,11 +897,15 @@ async fn uploads_many_granted_paths_concurrently() {
         .collect();
     let refs: Vec<&CachedPath> = extra.iter().collect();
     let payload = json!({
-        "v": 1,
-        "id": "grant-parallel-many",
+        "schema": GRANT_SCHEMA,
+        "issuer": "dev",
         "scope": SCOPE,
+        "subject": "nest-1",
+        "issued_at": Utc::now().timestamp(),
         "expires": 4_102_444_800i64,
+        "manifest_id": "22222222-3333-4444-8555-666666666666",
         "paths": grant_paths(&refs),
+        "files": [],
     });
     let granted = sign_grant(&payload);
     apply_with(

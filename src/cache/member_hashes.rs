@@ -263,7 +263,7 @@ mod tests {
         hashes.remember(&metadata, &metadata, hash, changed + SETTLE / 2);
         assert!(hashes.confirmed(&metadata, &hash).is_none());
         // Controlled writers bypass the racy-clean settle delay when metadata matches.
-        hashes.record_controlled_write(&metadata, &metadata, hash, changed + SETTLE / 2);
+        hashes.record_controlled_write(&metadata, &metadata, hash, SystemTime::now());
         assert!(hashes.confirmed(&metadata, &hash).is_some());
         fs::remove_dir_all(dir).ok();
     }
