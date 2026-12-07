@@ -1798,14 +1798,11 @@ async fn evaluate_commit_in(
 }
 
 /// The shipped reference Blueprints (`deploy/nixos/reference-blueprints/<name>`).
-fn cached_pin_roles_map() -> &'static std::sync::Mutex<
-    std::collections::HashMap<(String, String, Vec<String>), BTreeSet<String>>,
-> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<(String, String, Vec<String>), BTreeSet<String>>,
-        >,
-    > = std::sync::OnceLock::new();
+type PinRolesKey = (String, String, Vec<String>);
+type PinRolesCache = std::collections::HashMap<PinRolesKey, BTreeSet<String>>;
+
+fn cached_pin_roles_map() -> &'static std::sync::Mutex<PinRolesCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PinRolesCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 

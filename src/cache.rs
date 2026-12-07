@@ -635,8 +635,8 @@ pub async fn import_replica_closure(
     let mut members = Vec::new();
     let mut closure_size_bytes = 0u64;
     let mut root: Option<(ParsedNarInfo, String, String)> = None;
-    let mut in_flight: task::JoinSet<Result<(String, ParsedNarInfo, Option<(String, String)>)>> =
-        task::JoinSet::new();
+    type ReplicaImportItem = (String, ParsedNarInfo, Option<(String, String)>);
+    let mut in_flight: task::JoinSet<Result<ReplicaImportItem>> = task::JoinSet::new();
     let cache_base_url = source.cache_base_url.to_string();
     let source_public_key = source.public_key.to_string();
     let own_name_owned = own_name.to_string();
