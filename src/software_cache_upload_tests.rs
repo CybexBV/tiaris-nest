@@ -921,7 +921,8 @@ async fn uploads_many_granted_paths_concurrently() {
     assert_eq!(grant_state(&fixture).await.0, "uploaded");
     assert_eq!(held_state(&fixture).uploaded.len(), extra.len());
     let stored = server.lock().unwrap().stored.clone();
+    assert_eq!(stored.len(), extra.len() * 2);
     for path in &extra {
-        assert!(stored.contains_key(&format!("/o/dev/{SCOPE}/{}", path.nar_url)));
+        assert!(stored.contains_key(&path.nar_url));
     }
 }
