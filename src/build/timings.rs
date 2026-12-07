@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::cache::ExportTimings;
+use crate::{cache::ExportTimings, nix_log::BuildBreakdown};
 
 pub(super) const KEY: &str = "stage_timings";
 const SCHEMA: &str = "tiaris.nest.build-stage-timings.v1";
@@ -48,12 +48,34 @@ impl StageTimings {
     }
 
     /// Ends `nix build`, started when the previous stage finished.
-    pub(super) fn finish_nix_build(&mut self, realisation_started_at: Option<Instant>) {
+    pub(super) fn finish_nix_build(
+        &mut self,
+        realisation_started_at: Option<Instant>,
+        breakdown: &BuildBreakdown,
+    ) {
         if let Some(realising) = realisation_started_at {
             self.record(
                 "evaluation",
                 realising.saturating_duration_since(self.stage_started),
             );
+        }
+        self.values.insert(
+            "local_builds_count".into(),
+            json!(breakdown.local_builds_count),
+        );
+        self.values.insert(
+            "local_builds_cpu_ms".into(),
+            json!(breakdown.local_builds_cpu_ms),
+        );
+        self.values.insert(
+            "substitutions_count".into(),
+            json!(breakdown.substitutions_count),
+        );
+        self.values
+            .insert("substitutions_ms".into(), json!(breakdown.substitutions_ms));
+        if !breakdown.slowest_builds.is_empty() {
+            self.values
+                .insert("slowest_builds".into(), json!(breakdown.slowest_builds));
         }
         self.finish("nix_build");
     }

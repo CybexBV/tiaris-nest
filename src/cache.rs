@@ -1706,6 +1706,14 @@ pub(crate) fn open_cached_nar(cache_root: &Path, nar_url: &str) -> Result<fs::Fi
     Ok(file)
 }
 
+/// Whether `MemberHashes` already confirmed `expected` for this open regular
+/// file's exact identity and modification/change timestamps.
+pub(crate) fn confirmed_member_hash(metadata: &fs::Metadata, expected: &[u8; 32]) -> bool {
+    MemberHashes::global()
+        .confirmed(metadata, expected)
+        .is_some()
+}
+
 /// A SHA-256 hash in any of Nix's notations (SRI, `sha256:` hex or base32).
 pub(crate) fn sha256_digest(value: &str) -> Result<[u8; 32]> {
     parse_strong_sha256(value, "hash")

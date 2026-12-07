@@ -1699,40 +1699,90 @@ async fn evaluate_commit_in(
         )
         .collect::<Vec<_>>();
 
-    // Each reference at the pin and at the commit, one private store at a
-    // time. What the pin builds on a Nest is what a Tiaris release was made
-    // and tested with: the Tiaris packages, the initrd, generated
-    // configuration. Only work beyond that holds the commit back.
-    let mut known_roles = BTreeSet::new();
+    // Each reference at the pin (cached per immutable release pin + reference
+    // set) and at the commit, reusing one private dry-run store across all
+    // references instead of creating a fresh empty store per reference.
+    // What the pin builds on a Nest is what a Tiaris release was made and
+    // tested with: the Tiaris packages, the initrd, generated configuration.
+    // Only work beyond that holds the commit back.
+    let pin_cache_key = (
+        pin.commit.to_string(),
+        manage_source_url.to_string(),
+        references.clone(),
+    );
+    let cached_pin_roles = cached_pin_roles_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pin_cache_key)
+        .cloned();
+    let dry_run_store = match local_work::DryRunStore::create(&config.build.work_dir).await {
+        Ok(store) => store,
+        Err(error) => {
+            warn!(%commit, error = %format!("{error:#}"), "could not create private dry-run store");
+            return Ok(blocked(
+                REASON_EVALUATION_FAILED,
+                vec!["dry-run store".to_string()],
+            ));
+        }
+    };
+    let mut known_roles = cached_pin_roles.clone().unwrap_or_default();
     let mut possible_compiles = Vec::new();
+    let mut failed_reference: Option<String> = None;
     for reference in &references {
-        let both = async {
-            anyhow::Ok((
-                local_work::dry_run(config, &installable(&pin_flake, reference)).await?,
-                local_work::dry_run(config, &installable(&commit_flake, reference)).await?,
-            ))
+        let pin_result = if cached_pin_roles.is_some() {
+            Ok(None)
+        } else {
+            dry_run_store
+                .dry_run(config, &installable(&pin_flake, reference))
+                .await
+                .map(Some)
         };
-        match both.await {
-            Ok((pin, new)) => {
+        let new_result = match pin_result {
+            Ok(pin_work) => dry_run_store
+                .dry_run(config, &installable(&commit_flake, reference))
+                .await
+                .map(|new| (pin_work, new)),
+            Err(error) => Err(error),
+        };
+        match new_result {
+            Ok((pin_work, new)) => {
                 let compiles = new.possible_compiles();
                 // What is neither a download nor a script, at the commit:
                 // the Tiaris packages and whatever the public cache lacks.
                 info!(
                     %commit,
                     reference,
-                    local_at_pin = pin.len(),
+                    local_at_pin = pin_work.as_ref().map(|p| p.len()),
                     local_at_commit = new.len(),
                     compiles = ?compiles.iter().map(|(_, name)| name).collect::<Vec<_>>(),
                     "checked a reference"
                 );
-                known_roles.extend(pin.roles());
+                if let Some(pin_work) = pin_work {
+                    known_roles.extend(pin_work.roles());
+                }
                 possible_compiles.extend(compiles);
             }
             Err(error) => {
                 warn!(%commit, reference, error = %format!("{error:#}"), "could not evaluate a reference");
-                return Ok(blocked(REASON_EVALUATION_FAILED, vec![reference.clone()]));
+                failed_reference = Some(reference.clone());
+                break;
             }
         }
+    }
+    if let Err(error) = dry_run_store.remove().await {
+        warn!(%commit, error = %format!("{error:#}"), "could not remove private dry-run store");
+    }
+    if let Some(reference) = failed_reference {
+        return Ok(blocked(REASON_EVALUATION_FAILED, vec![reference]));
+    }
+    if cached_pin_roles.is_none() {
+        let mut cache = cached_pin_roles_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 8 {
+            cache.clear();
+        }
+        cache.insert(pin_cache_key, known_roles.clone());
     }
     let mut compiles = Vec::new();
     for (role, name) in possible_compiles {
@@ -1748,6 +1798,17 @@ async fn evaluate_commit_in(
 }
 
 /// The shipped reference Blueprints (`deploy/nixos/reference-blueprints/<name>`).
+fn cached_pin_roles_map() -> &'static std::sync::Mutex<
+    std::collections::HashMap<(String, String, Vec<String>), BTreeSet<String>>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<(String, String, Vec<String>), BTreeSet<String>>,
+        >,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 async fn reference_blueprint_names(config: &AppConfig, flake: &Path) -> Result<Vec<String>> {
     let mut command = crate::nix_command::tokio_command(&config.build.nix_binary);
     command
