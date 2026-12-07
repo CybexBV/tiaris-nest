@@ -2,7 +2,7 @@ mod member_hashes;
 pub mod seeds;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ffi::CString,
     fs,
     io::{self, Read},
@@ -12,6 +12,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::{
+        Arc, Mutex as StdMutex, OnceLock,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,7 +26,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
-use tokio::task;
+use tokio::{
+    sync::{
+        Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
+        RwLock as AsyncRwLock,
+    },
+    task,
+};
 
 use crate::{
     cache_egress::CacheEgressSnapshot, config::AppConfig, db, models::BuildJob, protected_material,
@@ -49,43 +59,153 @@ const OFFSITE_CACHE_PUBLIC_KEYS: [&str; 2] = [
 const PROVENANCE_SUBSTITUTE: &str = "substitute";
 const PROVENANCE_BUILT: &str = "built";
 
+#[derive(Debug)]
+enum ProcessCacheGuard {
+    None,
+    Shared(#[allow(dead_code)] OwnedRwLockReadGuard<()>),
+    Exclusive(#[allow(dead_code)] OwnedRwLockWriteGuard<()>),
+}
+
 /// Cross-process lease for the cache filesystem and its artifact inventory.
 ///
 /// A process-local mutex would still let an overlapping Nest process (for
 /// example during a service restart) sweep files that `nix copy` is publishing.
 /// Keep this descriptor open for the complete filesystem + SQLite mutation so
-/// all Nest processes agree on the same serialization boundary.
+/// all Nest processes agree on the same serialization boundary. A writer-preferring
+/// in-process `RwLock` sits in front of `flock` so overlapping shared readers can
+/// never starve exclusive retention, remediation, or quarantine.
 #[derive(Debug)]
-struct CacheMutationLock(fs::File);
+struct CacheMutationLock {
+    file: fs::File,
+    _process_guard: ProcessCacheGuard,
+}
 
 impl Drop for CacheMutationLock {
     fn drop(&mut self) {
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn cache_process_rwlock(cache_root: &Path) -> Arc<AsyncRwLock<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncRwLock<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(cache_root.to_path_buf())
+            .or_insert_with(|| Arc::new(AsyncRwLock::new(()))),
+    )
+}
+
+fn cache_nix_copy_mutex(cache_root: &Path) -> Arc<AsyncMutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(cache_root.to_path_buf())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    )
+}
+
+async fn acquire_nix_copy_writer_lock(config: &AppConfig) -> OwnedMutexGuard<()> {
+    cache_nix_copy_mutex(&config.cache.root_dir)
+        .lock_owned()
+        .await
+}
+
+fn reserved_cache_bytes_counter(cache_root: &Path) -> Arc<AtomicU64> {
+    static COUNTERS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AtomicU64>>>> = OnceLock::new();
+    let map = COUNTERS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(cache_root.to_path_buf())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+    )
+}
+
+/// Reserves `bytes` against the cache filesystem's free-space headroom while a
+/// concurrent export or replica download writes to disk, preventing parallel
+/// writers from passing `ensure_headroom` against the same free bytes.
+pub(crate) struct HeadroomReservation {
+    counter: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl HeadroomReservation {
+    pub(crate) fn reserve(cache_dir: &Path, bytes: u64, context: &str) -> Result<Self> {
+        let counter = reserved_cache_bytes_counter(cache_dir);
+        let total = counter
+            .fetch_add(bytes, AtomicOrdering::AcqRel)
+            .saturating_add(bytes);
+        let guard = Self { counter, bytes };
+        crate::disk::ensure_headroom(cache_dir, total, context)?;
+        Ok(guard)
+    }
+}
+
+impl Drop for HeadroomReservation {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, AtomicOrdering::Release);
+    }
+}
+
+struct PartialFileGuard(Option<PathBuf>);
+
+impl PartialFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
 async fn acquire_cache_mutation_lock(config: &AppConfig) -> Result<CacheMutationLock> {
     let cache_root = config.cache.root_dir.clone();
-    task::spawn_blocking(move || acquire_cache_mutation_lock_blocking(&cache_root))
+    let process_guard = cache_process_rwlock(&cache_root).write_owned().await;
+    let mut lock = task::spawn_blocking(move || acquire_cache_mutation_lock_blocking(&cache_root))
         .await
-        .context("join cache mutation lock task")?
+        .context("join cache mutation lock task")??;
+    lock._process_guard = ProcessCacheGuard::Exclusive(process_guard);
+    Ok(lock)
 }
 
 /// Shared cross-process lease (`LOCK_SH`) for additive cache operations
 /// (exports, replica imports, seed checks/exports). Multiple additive writers
-/// run concurrently while still excluding destructive retention/sweeps (`LOCK_EX`).
+/// run concurrently while still excluding destructive retention/sweeps/quarantine (`LOCK_EX`).
 async fn acquire_cache_shared_lock(config: &AppConfig) -> Result<CacheMutationLock> {
     let cache_root = config.cache.root_dir.clone();
-    task::spawn_blocking(move || acquire_cache_shared_lock_blocking(&cache_root))
+    let process_guard = cache_process_rwlock(&cache_root).read_owned().await;
+    let mut lock = task::spawn_blocking(move || acquire_cache_shared_lock_blocking(&cache_root))
         .await
-        .context("join shared cache lock task")?
+        .context("join shared cache lock task")??;
+    lock._process_guard = ProcessCacheGuard::Shared(process_guard);
+    Ok(lock)
 }
 
 async fn try_acquire_cache_mutation_lock(config: &AppConfig) -> Result<Option<CacheMutationLock>> {
     let cache_root = config.cache.root_dir.clone();
-    task::spawn_blocking(move || try_acquire_cache_mutation_lock_blocking(&cache_root))
+    let Ok(process_guard) = cache_process_rwlock(&cache_root).try_write_owned() else {
+        return Ok(None);
+    };
+    let lock = task::spawn_blocking(move || try_acquire_cache_mutation_lock_blocking(&cache_root))
         .await
-        .context("join non-blocking cache mutation lock task")?
+        .context("join non-blocking cache mutation lock task")??;
+    Ok(lock.map(|mut lock| {
+        lock._process_guard = ProcessCacheGuard::Exclusive(process_guard);
+        lock
+    }))
 }
 
 fn acquire_cache_mutation_lock_blocking(cache_root: &Path) -> Result<CacheMutationLock> {
@@ -103,7 +223,10 @@ fn acquire_cache_lock_blocking(
     let lock = open_cache_mutation_lock(cache_root)?;
     loop {
         if unsafe { libc::flock(lock.as_raw_fd(), operation) } == 0 {
-            return Ok(CacheMutationLock(lock));
+            return Ok(CacheMutationLock {
+                file: lock,
+                _process_guard: ProcessCacheGuard::None,
+            });
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -118,7 +241,10 @@ fn try_acquire_cache_mutation_lock_blocking(
 ) -> Result<Option<CacheMutationLock>> {
     let lock = open_cache_mutation_lock(cache_root)?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(CacheMutationLock(lock)));
+        return Ok(Some(CacheMutationLock {
+            file: lock,
+            _process_guard: ProcessCacheGuard::None,
+        }));
     }
     let error = io::Error::last_os_error();
     if matches!(error.kind(), io::ErrorKind::WouldBlock) {
@@ -455,7 +581,7 @@ pub async fn export_output(
     if db::protected_build_job_remediation_exists(pool, job.id).await? {
         bail!("build is quarantined by the protected-material boundary");
     }
-    crate::disk::ensure_headroom(
+    let _headroom = HeadroomReservation::reserve(
         &config.cache.root_dir,
         closure_size_bytes.max(0) as u64,
         "Nest cache export",
@@ -467,95 +593,84 @@ pub async fn export_output(
     // failed signature/hash check removes the signed discovery record from
     // service; unreferenced NAR bytes are subsequently eligible for sweeping.
     let quarantine_dir = config.paths.data_dir.join("cache-quarantine");
-    let private_key_path = config.cache.private_key_path.clone();
-    let nix_binary = config.build.nix_binary.clone();
-    let store_path = store_path.to_string();
-    let evaluated_derivation = evaluated_derivation.map(str::to_string);
-    let managed_job_id = job.managed_job_id.clone();
-    let artifact_hash = artifact_hash.to_string();
     let export_timeout = Duration::from_secs(config.build.timeout_seconds);
     let cancellation = crate::subprocess::current_cancellation();
-    task::spawn_blocking(move || {
-        fs::create_dir_all(&cache_dir)
-            .with_context(|| format!("create cache directory {}", cache_dir.display()))?;
-        prepare_quarantine_root(&cache_dir, &quarantine_dir)?;
-        let destination = export_destination(&cache_dir, &private_key_path);
-        let copy_started = Instant::now();
-        copy_store_path_to_cache_controlled(
-            &nix_binary,
-            &destination,
-            &cache_dir,
-            &quarantine_dir,
-            &private_key_path,
-            &store_path,
-            export_timeout,
-            &cancellation,
-        )?;
-        cancellation_check(&cancellation)?;
-        let copy = copy_started.elapsed();
-        let cache_info = read_nix_cache_info(&cache_dir)?;
-        let manifest_started = Instant::now();
-        let verified = build_or_quarantine_closure_manifest_with_options(
-            &cache_dir,
-            &quarantine_dir,
-            &store_path,
-            evaluated_derivation.as_deref(),
-            &public_key,
-            recorded_manifest.as_ref(),
-            true,
-        )?;
-        let timings = ExportTimings {
-            copy,
-            manifest: manifest_started.elapsed(),
-            hashed_file_size_bytes: verified.hashed_file_size_bytes,
-            total_file_size_bytes: verified.total_file_size_bytes,
-        };
-        let closure_file_size_bytes = i64::try_from(verified.total_file_size_bytes)
-            .context("verified closure compressed size exceeded reporting range")?;
-        let nar_len = u64::try_from(verified.root_narinfo.file_size)
-            .context("verified root NAR FileSize was negative")?;
-        let narinfo_name = verified
-            .root_narinfo_path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| anyhow!("verified root NARInfo had no safe filename"))?
-            .to_string();
-        let narinfo = verified.root_narinfo;
-        let metadata = json!({
-            "cache_schema": "tiaris.nest.cache.v1",
-            "public_key_fingerprint": public_key_fingerprint(&public_key),
-            "nix_cache_info": cache_info,
-            "narinfo": narinfo_name,
-            "signatures": narinfo.signatures,
-            "file_size": narinfo.file_size,
-            "nar_size": narinfo.nar_size,
-            "closure_size": closure_size_bytes,
-            "closure_file_size": closure_file_size_bytes,
-            "source_build_job_id": managed_job_id,
-            "closure_manifest": verified.manifest,
-            "closure_manifest_sha256": verified.manifest_sha256,
-        });
-        Ok(CachedNixArtifact {
-            artifact_hash,
-            size_bytes: nar_len as i64,
-            nar_path: verified.root_nar_path,
-            narinfo_path: verified.root_narinfo_path,
-            nar_url: narinfo.url,
-            store_path,
-            file_hash: narinfo.file_hash,
-            nar_hash: narinfo.nar_hash,
-            nar_size_bytes: narinfo.nar_size,
-            closure_size_bytes,
-            closure_file_size_bytes,
-            compression: narinfo.compression,
-            references: narinfo.references,
-            metadata,
-            timings,
-            _mutation_lock: mutation_lock,
-        })
+    let copy_started = Instant::now();
+    let mutation_lock = copy_store_paths_to_cache_async(
+        config,
+        mutation_lock,
+        vec![store_path.to_string()],
+        export_timeout,
+        cancellation.clone(),
+    )
+    .await?;
+    cancellation_check(&cancellation)?;
+    let copy = copy_started.elapsed();
+    let cache_dir_for_info = cache_dir.clone();
+    let cache_info = task::spawn_blocking(move || read_nix_cache_info(&cache_dir_for_info))
+        .await
+        .context("join read nix-cache-info task")??;
+    let manifest_started = Instant::now();
+    let (verified, mutation_lock) = verify_or_quarantine_closure_manifest_async(
+        config,
+        mutation_lock,
+        &quarantine_dir,
+        store_path,
+        evaluated_derivation,
+        &public_key,
+        recorded_manifest.as_ref(),
+        true,
+    )
+    .await?;
+    let timings = ExportTimings {
+        copy,
+        manifest: manifest_started.elapsed(),
+        hashed_file_size_bytes: verified.hashed_file_size_bytes,
+        total_file_size_bytes: verified.total_file_size_bytes,
+    };
+    let closure_file_size_bytes = i64::try_from(verified.total_file_size_bytes)
+        .context("verified closure compressed size exceeded reporting range")?;
+    let nar_len = u64::try_from(verified.root_narinfo.file_size)
+        .context("verified root NAR FileSize was negative")?;
+    let narinfo_name = verified
+        .root_narinfo_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| anyhow!("verified root NARInfo had no safe filename"))?
+        .to_string();
+    let narinfo = verified.root_narinfo;
+    let metadata = json!({
+        "cache_schema": "tiaris.nest.cache.v1",
+        "public_key_fingerprint": public_key_fingerprint(&public_key),
+        "nix_cache_info": cache_info,
+        "narinfo": narinfo_name,
+        "signatures": narinfo.signatures,
+        "file_size": narinfo.file_size,
+        "nar_size": narinfo.nar_size,
+        "closure_size": closure_size_bytes,
+        "closure_file_size": closure_file_size_bytes,
+        "source_build_job_id": job.managed_job_id,
+        "closure_manifest": verified.manifest,
+        "closure_manifest_sha256": verified.manifest_sha256,
+    });
+    Ok(CachedNixArtifact {
+        artifact_hash: artifact_hash.to_string(),
+        size_bytes: nar_len as i64,
+        nar_path: verified.root_nar_path,
+        narinfo_path: verified.root_narinfo_path,
+        nar_url: narinfo.url,
+        store_path: store_path.to_string(),
+        file_hash: narinfo.file_hash,
+        nar_hash: narinfo.nar_hash,
+        nar_size_bytes: narinfo.nar_size,
+        closure_size_bytes,
+        closure_file_size_bytes,
+        compression: narinfo.compression,
+        references: narinfo.references,
+        metadata,
+        timings,
+        _mutation_lock: mutation_lock,
     })
-    .await
-    .context("join cache export task")?
 }
 
 /// A verified closure to mirror from an approved sibling Nest cache.
@@ -635,7 +750,8 @@ pub async fn import_replica_closure(
     let mut members = Vec::new();
     let mut closure_size_bytes = 0u64;
     let mut root: Option<(ParsedNarInfo, String, String)> = None;
-    type ReplicaImportItem = (String, ParsedNarInfo, Option<(String, String)>);
+    let mut non_root_narinfos: Vec<(String, String)> = Vec::new();
+    type ReplicaImportItem = (String, ParsedNarInfo, String, String, bool);
     let mut in_flight: task::JoinSet<Result<ReplicaImportItem>> = task::JoinSet::new();
     let cache_base_url = source.cache_base_url.to_string();
     let source_public_key = source.public_key.to_string();
@@ -704,7 +820,8 @@ pub async fn import_replica_closure(
                 .await
                 .context("join replica cache member check")?;
                 if !already_present {
-                    crate::disk::ensure_headroom(&cache_dir, file_size, "Nest replica copy")?;
+                    let _headroom =
+                        HeadroomReservation::reserve(&cache_dir, file_size, "Nest replica copy")?;
                     fetch_replica_nar(
                         &client,
                         &cache_base_url,
@@ -718,33 +835,25 @@ pub async fn import_replica_closure(
                     .await?;
                 }
                 let signed = append_own_signature(&raw, &narinfo, &signing_key, &own_name_owned)?;
-                // Defer publishing the root NARInfo until after all dependencies
-                // are written and synced with `syncfs`, preserving crash safety.
-                let deferred_root = if is_root {
-                    Some((narinfo_filename, signed))
-                } else {
-                    let dir = cache_dir.clone();
-                    task::spawn_blocking(move || {
-                        write_replica_narinfo(&dir, &narinfo_filename, &signed)
-                    })
-                    .await
-                    .context("join replica narinfo write")??;
-                    None
-                };
-                Ok((store_path, narinfo, deferred_root))
+                // Defer publishing all NARInfos (both non-root and root) until
+                // every NAR has been downloaded and synced with `syncfs`, so a
+                // power cut can never leave a NARInfo pointing to an unsynced NAR.
+                Ok((store_path, narinfo, narinfo_filename, signed, is_root))
             });
         }
         let Some(joined) = in_flight.join_next().await else {
             break;
         };
-        let (store_path, narinfo, deferred_root) = match joined {
+        let (store_path, narinfo, narinfo_filename, signed, is_root) = match joined {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
                 in_flight.abort_all();
+                while in_flight.join_next().await.is_some() {}
                 return Err(error);
             }
             Err(error) => {
                 in_flight.abort_all();
+                while in_flight.join_next().await.is_some() {}
                 return Err(anyhow!("replica import worker failed: {error}"));
             }
         };
@@ -761,13 +870,16 @@ pub async fn import_replica_closure(
                     || queued_or_visited.len() as u64 > source.closure_member_count
                 {
                     in_flight.abort_all();
+                    while in_flight.join_next().await.is_some() {}
                     bail!("replica closure has more members than the origin closure");
                 }
                 queue.push_back(reference.clone());
             }
         }
-        if let Some((root_filename, root_signed)) = deferred_root {
-            root = Some((narinfo, root_filename, root_signed));
+        if is_root {
+            root = Some((narinfo, narinfo_filename, signed));
+        } else {
+            non_root_narinfos.push((narinfo_filename, signed));
         }
         members.push(store_path);
     }
@@ -789,33 +901,31 @@ pub async fn import_replica_closure(
     let sync_dir = cache_dir.clone();
     task::spawn_blocking(move || -> Result<()> {
         sync_cache_filesystem(&sync_dir)?;
+        for (filename, signed) in &non_root_narinfos {
+            write_replica_narinfo(&sync_dir, filename, signed)?;
+        }
         write_replica_narinfo(&sync_dir, &root_filename, &root_signed)?;
         sync_cache_filesystem(&sync_dir)?;
         Ok(())
     })
     .await
-    .context("join replica root publish")??;
+    .context("join replica narinfo publish")??;
 
-    let cache_dir_for_verify = cache_dir.clone();
-    let quarantine_for_verify = quarantine_dir.clone();
     let toplevel = source.toplevel_store_path.to_string();
-    let evaluated_derivation = source.evaluated_derivation.map(str::to_string);
-    let public_key_for_verify = public_key.clone();
     let recorded_manifest = db::recorded_closure_manifest(pool, &toplevel).await?;
     let copy = copy_started.elapsed();
     let manifest_started = Instant::now();
-    let verified = task::spawn_blocking(move || {
-        build_or_quarantine_closure_manifest(
-            &cache_dir_for_verify,
-            &quarantine_for_verify,
-            &toplevel,
-            evaluated_derivation.as_deref(),
-            &public_key_for_verify,
-            recorded_manifest.as_ref(),
-        )
-    })
-    .await
-    .context("join replica verification task")??;
+    let (verified, mutation_lock) = verify_or_quarantine_closure_manifest_async(
+        config,
+        mutation_lock,
+        &quarantine_dir,
+        &toplevel,
+        source.evaluated_derivation,
+        &public_key,
+        recorded_manifest.as_ref(),
+        false,
+    )
+    .await?;
     let timings = ExportTimings {
         copy,
         manifest: manifest_started.elapsed(),
@@ -939,6 +1049,7 @@ async fn fetch_replica_nar(
         ".{nar_filename}.replica-{job_id}-{}-{seq}.part",
         std::process::id()
     ));
+    let mut partial_guard = PartialFileGuard::new(partial_path.clone());
     let mut file = tokio::fs::File::create(&partial_path)
         .await
         .with_context(|| format!("create partial NAR {}", partial_path.display()))?;
@@ -954,7 +1065,6 @@ async fn fetch_replica_nar(
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| anyhow!("origin NAR size overflowed"))?;
         if written > expected_size {
-            let _ = tokio::fs::remove_file(&partial_path).await;
             bail!("origin NAR {nar_filename} is larger than its NARInfo FileSize");
         }
         hasher.update(&chunk);
@@ -963,10 +1073,15 @@ async fn fetch_replica_nar(
             .with_context(|| format!("write partial NAR {}", partial_path.display()))?;
     }
     file.flush().await?;
+    let written_meta = file
+        .metadata()
+        .await
+        .with_context(|| format!("stat partial NAR {}", partial_path.display()))?;
+    let written_dev = written_meta.dev();
+    let written_ino = written_meta.ino();
     drop(file);
     let actual: [u8; 32] = hasher.finalize().into();
     if written != expected_size || &actual != expected_hash {
-        let _ = tokio::fs::remove_file(&partial_path).await;
         bail!("origin NAR {nar_filename} did not match its NARInfo FileHash/FileSize");
     }
     tokio::fs::set_permissions(&partial_path, fs::Permissions::from_mode(0o644))
@@ -975,6 +1090,7 @@ async fn fetch_replica_nar(
     tokio::fs::rename(&partial_path, &final_path)
         .await
         .with_context(|| format!("publish mirrored NAR {}", final_path.display()))?;
+    partial_guard.disarm();
     let record_path = final_path.clone();
     let _ = task::spawn_blocking(move || {
         if let Ok(opened) = fs::OpenOptions::new()
@@ -983,7 +1099,11 @@ async fn fetch_replica_nar(
             .open(&record_path)
         {
             if let Ok(meta) = opened.metadata() {
-                if meta.is_file() && meta.len() == expected_size {
+                if meta.is_file()
+                    && meta.dev() == written_dev
+                    && meta.ino() == written_ino
+                    && meta.len() == expected_size
+                {
                     MemberHashes::global().record_controlled_write(
                         &meta,
                         &meta,
@@ -1140,6 +1260,159 @@ fn cancellation_check(token: &tokio_util::sync::CancellationToken) -> Result<()>
     Ok(())
 }
 
+/// Run `nix copy --to file://` serialized against other `nix copy` writers
+/// while holding `LOCK_SH`. If Nix reports an interrupted NARInfo, release
+/// `LOCK_SH`, acquire `LOCK_EX` to quarantine safely, and retry under `LOCK_SH`.
+async fn copy_store_paths_to_cache_async(
+    config: &AppConfig,
+    mut mutation_lock: CacheMutationLock,
+    store_paths: Vec<String>,
+    time_limit: Duration,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<CacheMutationLock> {
+    let cache_dir = config.cache.root_dir.clone();
+    let quarantine_dir = config.paths.data_dir.join("cache-quarantine");
+    let private_key_path = config.cache.private_key_path.clone();
+    let nix_binary = config.build.nix_binary.clone();
+    let started = Instant::now();
+    for attempt in 0..CACHE_EXPORT_COPY_MAX_ATTEMPTS {
+        cancellation_check(&cancellation)?;
+        let remaining = time_limit
+            .checked_sub(started.elapsed())
+            .ok_or_else(|| anyhow!("cache export timed out"))?;
+        let nix_copy_guard = acquire_nix_copy_writer_lock(config).await;
+        let cache_dir_copy = cache_dir.clone();
+        let quarantine_dir_copy = quarantine_dir.clone();
+        let private_key_copy = private_key_path.clone();
+        let nix_binary_copy = nix_binary.clone();
+        let store_paths_copy = store_paths.clone();
+        let cancellation_copy = cancellation.clone();
+        let outcome = task::spawn_blocking(move || -> Result<Result<(), (String, Vec<u8>)>> {
+            fs::create_dir_all(&cache_dir_copy)
+                .with_context(|| format!("create cache directory {}", cache_dir_copy.display()))?;
+            prepare_quarantine_root(&cache_dir_copy, &quarantine_dir_copy)?;
+            let _usage_change = crate::cache_usage::Mutation::new(&cache_dir_copy);
+            let destination = export_destination(&cache_dir_copy, &private_key_copy);
+            let mut command = crate::nix_command::std_command(&nix_binary_copy);
+            command.arg("copy").arg("--to").arg(&destination);
+            for store_path in &store_paths_copy {
+                command.arg(store_path);
+            }
+            let output =
+                crate::subprocess::blocking_output(&mut command, remaining, &cancellation_copy)
+                    .with_context(|| format!("run {nix_binary_copy} copy to local binary cache"))?;
+            if output.status.success() {
+                return Ok(Ok(()));
+            }
+            let command_error = bounded_command_error(&output.stderr, &private_key_copy);
+            Ok(Err((command_error, output.stderr)))
+        })
+        .await
+        .context("join cache export copy task")??;
+        drop(nix_copy_guard);
+        match outcome {
+            Ok(()) => return Ok(mutation_lock),
+            Err((command_error, stderr)) => {
+                if interrupted_export_narinfo_filename(&stderr).is_some() {
+                    // Never quarantine under LOCK_SH: release the shared lease,
+                    // acquire LOCK_EX, revalidate and quarantine safely, then re-lock.
+                    drop(mutation_lock);
+                    let exclusive_lock = acquire_cache_mutation_lock(config).await?;
+                    let cache_dir_q = cache_dir.clone();
+                    let quarantine_dir_q = quarantine_dir.clone();
+                    let quarantined = task::spawn_blocking(move || {
+                        quarantine_interrupted_export_narinfo(
+                            &cache_dir_q,
+                            &quarantine_dir_q,
+                            &stderr,
+                        )
+                    })
+                    .await
+                    .context("join interrupted narinfo quarantine task")??;
+                    drop(exclusive_lock);
+                    mutation_lock = acquire_cache_shared_lock(config).await?;
+                    if let Some(narinfo_filename) = quarantined {
+                        tracing::warn!(
+                            narinfo_filename,
+                            attempt = attempt + 1,
+                            retrying = attempt + 1 < CACHE_EXPORT_COPY_MAX_ATTEMPTS,
+                            "quarantined incomplete NARInfo left by an interrupted cache export"
+                        );
+                        if attempt + 1 < CACHE_EXPORT_COPY_MAX_ATTEMPTS {
+                            continue;
+                        }
+                    }
+                }
+                bail!("nix copy failed: {command_error}");
+            }
+        }
+    }
+    unreachable!("cache export copy loop returns on its final attempt")
+}
+
+/// Verify a closure manifest under the caller's `LOCK_SH`. If verification
+/// fails, release `LOCK_SH`, acquire `LOCK_EX`, and re-verify before
+/// quarantining or unlinking so concurrent writers can never be disrupted.
+#[allow(clippy::too_many_arguments)]
+async fn verify_or_quarantine_closure_manifest_async(
+    config: &AppConfig,
+    mutation_lock: CacheMutationLock,
+    quarantine_root: &Path,
+    root_store_path: &str,
+    evaluated_derivation: Option<&str>,
+    trusted_public_key: &str,
+    recorded_manifest: Option<&Value>,
+    trust_fresh_writes: bool,
+) -> Result<(VerifiedClosureManifest, CacheMutationLock)> {
+    let cache_root = config.cache.root_dir.clone();
+    let root_store_path_owned = root_store_path.to_string();
+    let evaluated_derivation_owned = evaluated_derivation.map(str::to_string);
+    let trusted_public_key_owned = trusted_public_key.to_string();
+    let recorded_manifest_owned = recorded_manifest.cloned();
+    let shared_check = task::spawn_blocking(move || {
+        build_closure_manifest_with_options(
+            &cache_root,
+            &root_store_path_owned,
+            evaluated_derivation_owned.as_deref(),
+            &trusted_public_key_owned,
+            &mut Vec::new(),
+            MemberHashes::global(),
+            &ProvenanceRule::new(recorded_manifest_owned.as_ref()),
+            trust_fresh_writes,
+        )
+    })
+    .await
+    .context("join closure manifest check task")?;
+    if let Ok(verified) = shared_check {
+        return Ok((verified, mutation_lock));
+    }
+    // Re-check and quarantine only under LOCK_EX so another concurrent writer
+    // repairing the same member cannot have its replacement deleted.
+    drop(mutation_lock);
+    let exclusive_lock = acquire_cache_mutation_lock(config).await?;
+    let cache_root = config.cache.root_dir.clone();
+    let quarantine_root = quarantine_root.to_path_buf();
+    let root_store_path_owned = root_store_path.to_string();
+    let evaluated_derivation_owned = evaluated_derivation.map(str::to_string);
+    let trusted_public_key_owned = trusted_public_key.to_string();
+    let recorded_manifest_owned = recorded_manifest.cloned();
+    let verified = task::spawn_blocking(move || {
+        build_or_quarantine_closure_manifest_with_options(
+            &cache_root,
+            &quarantine_root,
+            &root_store_path_owned,
+            evaluated_derivation_owned.as_deref(),
+            &trusted_public_key_owned,
+            recorded_manifest_owned.as_ref(),
+            trust_fresh_writes,
+        )
+    })
+    .await
+    .context("join exclusive closure quarantine task")??;
+    Ok((verified, exclusive_lock))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn copy_store_path_to_cache_controlled(
     nix_binary: &str,
@@ -1163,6 +1436,7 @@ fn copy_store_path_to_cache_controlled(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn copy_store_paths_to_cache_controlled(
     nix_binary: &str,
@@ -1304,11 +1578,11 @@ pub async fn record_cached_artifact(
     )
     .await
     .map_err(anyhow::Error::from)?;
-    let result = enforce_retention_locked(pool, config).await;
-    // Make the export-to-inventory lock lifetime explicit. In particular, do
-    // not let a future refactor release it before retention sees the new row.
+    // Release the shared export lock only after SQLite durably holds the new
+    // artifact row, then acquire the exclusive mutation lock for retention so
+    // sweeps never race with or delete another concurrent worker's files.
     drop(artifact);
-    result
+    enforce_retention(pool, config).await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -3610,6 +3884,35 @@ mod tests {
             .unwrap()
             .expect("exclusive lock succeeds after all shared locks drop");
         drop(exclusive);
+
+        // PartialFileGuard removes unfinished temp files on drop and preserves disarmed ones.
+        let leaked = root.join("leaked.part");
+        fs::write(&leaked, b"partial").unwrap();
+        {
+            let _guard = PartialFileGuard::new(leaked.clone());
+        }
+        assert!(!leaked.exists(), "partial file must be removed on drop");
+        let kept = root.join("published.nar");
+        fs::write(&kept, b"complete").unwrap();
+        {
+            let mut guard = PartialFileGuard::new(kept.clone());
+            guard.disarm();
+        }
+        assert!(kept.exists(), "disarmed partial guard must keep file");
+
+        // HeadroomReservation accumulates concurrent reservations and releases on drop.
+        let counter = reserved_cache_bytes_counter(&cache_root);
+        assert_eq!(counter.load(AtomicOrdering::Acquire), 0);
+        {
+            let _r1 = HeadroomReservation::reserve(&cache_root, 1024, "test 1").unwrap();
+            assert_eq!(counter.load(AtomicOrdering::Acquire), 1024);
+            let _r2 = HeadroomReservation::reserve(&cache_root, 2048, "test 2").unwrap();
+            assert_eq!(counter.load(AtomicOrdering::Acquire), 3072);
+            // An impossible reservation fails and does not leak reserved bytes.
+            assert!(HeadroomReservation::reserve(&cache_root, u64::MAX / 2, "test huge").is_err());
+            assert_eq!(counter.load(AtomicOrdering::Acquire), 3072);
+        }
+        assert_eq!(counter.load(AtomicOrdering::Acquire), 0);
         fs::remove_dir_all(root).ok();
     }
 
