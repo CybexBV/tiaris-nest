@@ -658,24 +658,34 @@ pub struct VerifiedStagedMembers {
     pub missing_nar_bytes: u64,
 }
 
+const LOOPBACK_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const LOOPBACK_MAX_CONCURRENT_STREAMS: usize = 16;
+
 /// Ephemeral `127.0.0.1` HTTP binary cache backed directly by an open,
 /// verified [`VerifiedStagedMembers`] file in RAM tmpfs, avoiding writing
 /// compressed NARs to the target disk only for `nix copy` to read them back.
 pub struct LoopbackCache {
     pub url: String,
+    cancel: tokio_util::sync::CancellationToken,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl LoopbackCache {
-    /// Shut down the loopback server and confirm the backing file did not
-    /// change while Nix read from it.
+    /// Shut down the loopback server, cancel any active streams, and confirm
+    /// the backing file did not change while Nix read from it.
     pub async fn finish(mut self, staged: &VerifiedStagedMembers) -> Result<()> {
+        self.cancel.cancel();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.await;
+        if let Some(mut handle) = self.handle.take() {
+            if tokio::time::timeout(LOOPBACK_SHUTDOWN_TIMEOUT, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
         }
         ensure!(
             FileState::of(&staged.file)? == staged.state,
@@ -687,8 +697,12 @@ impl LoopbackCache {
 
 impl Drop for LoopbackCache {
     fn drop(&mut self) {
+        self.cancel.cancel();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
         }
     }
 }
@@ -708,7 +722,14 @@ impl VerifiedStagedMembers {
                 .context("clone verified staged members handle")?,
         );
         let entries = Arc::new(self.entries.clone());
-        let state = (file, entries);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let permits = Arc::new(tokio::sync::Semaphore::new(LOOPBACK_MAX_CONCURRENT_STREAMS));
+        let state = LoopbackState {
+            file,
+            entries,
+            cancel: cancel.clone(),
+            permits,
+        };
         let app = axum::Router::new()
             .route("/nix-cache-info", axum::routing::get(serve_cache_info))
             .route("/:name", axum::routing::get(serve_root_entry))
@@ -728,6 +749,7 @@ impl VerifiedStagedMembers {
         });
         Ok(LoopbackCache {
             url: format!("http://{addr}"),
+            cancel,
             shutdown: Some(shutdown_tx),
             handle: Some(handle),
         })
@@ -813,7 +835,13 @@ pub fn verify_staged_stream(
     })
 }
 
-type LoopbackState = (Arc<File>, Arc<BTreeMap<String, (u64, u64)>>);
+#[derive(Clone)]
+struct LoopbackState {
+    file: Arc<File>,
+    entries: Arc<BTreeMap<String, (u64, u64)>>,
+    cancel: tokio_util::sync::CancellationToken,
+    permits: Arc<tokio::sync::Semaphore>,
+}
 
 async fn serve_cache_info(
     axum::extract::State(state): axum::extract::State<LoopbackState>,
@@ -845,15 +873,22 @@ async fn serve_nar_entry(
 }
 
 async fn serve_tar_entry(
-    (file, entries): LoopbackState,
+    state: LoopbackState,
     key: &str,
     content_type: &'static str,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    let Some(&(offset, len)) = entries.get(key) else {
+    if state.cancel.is_cancelled() {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let Some(&(offset, len)) = state.entries.get(key) else {
         return axum::http::StatusCode::NOT_FOUND.into_response();
     };
+    let Ok(permit) = state.permits.clone().acquire_owned().await else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     const INLINE_LIMIT: u64 = 256 * 1024;
+    let file = state.file;
     if len <= INLINE_LIMIT {
         let mut buf = vec![0u8; len as usize];
         let read_result = tokio::task::spawn_blocking(move || {
@@ -861,6 +896,7 @@ async fn serve_tar_entry(
             Ok::<Vec<u8>, io::Error>(buf)
         })
         .await;
+        drop(permit);
         return match read_result {
             Ok(Ok(bytes)) => (
                 axum::http::StatusCode::OK,
@@ -875,19 +911,35 @@ async fn serve_tar_entry(
         };
     }
     let (mut writer, reader) = tokio::io::duplex(256 * 1024);
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
+    let cancel = state.cancel;
+    tokio::spawn(async move {
         use tokio::io::AsyncWriteExt as _;
-        let mut buf = vec![0u8; 256 * 1024];
+        let _permit = permit;
         let mut remaining = len;
         let mut pos = offset;
         while remaining > 0 {
-            let want = remaining.min(buf.len() as u64) as usize;
-            if file.read_exact_at(&mut buf[..want], pos).is_err() {
+            if cancel.is_cancelled() {
                 break;
             }
-            if handle.block_on(writer.write_all(&buf[..want])).is_err() {
-                break;
+            let want = remaining.min(256 * 1024) as usize;
+            let file_chunk = Arc::clone(&file);
+            let chunk = match tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; want];
+                file_chunk.read_exact_at(&mut buf, pos)?;
+                Ok::<Vec<u8>, io::Error>(buf)
+            })
+            .await
+            {
+                Ok(Ok(buf)) => buf,
+                _ => break,
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                result = writer.write_all(&chunk) => {
+                    if result.is_err() {
+                        break;
+                    }
+                }
             }
             pos += want as u64;
             remaining -= want as u64;

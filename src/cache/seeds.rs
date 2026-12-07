@@ -350,100 +350,77 @@ async fn export_batch(
     public_key: &str,
     closure_size_bytes: u64,
 ) -> Result<()> {
-    let _mutation_lock = super::acquire_cache_shared_lock(config).await?;
-    crate::disk::ensure_headroom(
+    let mutation_lock = super::acquire_cache_shared_lock(config).await?;
+    let _headroom = super::HeadroomReservation::reserve(
         &config.cache.root_dir,
         closure_size_bytes,
         "Nest cache seed batch export",
     )?;
-    let cache_dir = config.cache.root_dir.clone();
     let quarantine_dir = config.paths.data_dir.join("cache-quarantine");
-    let private_key_path = config.cache.private_key_path.clone();
-    let nix_binary = config.build.nix_binary.clone();
     let export_timeout = Duration::from_secs(config.build.timeout_seconds);
-    let store_paths = store_paths.to_vec();
-    let public_key = public_key.to_string();
-    task::spawn_blocking(move || {
-        fs::create_dir_all(&cache_dir)
-            .with_context(|| format!("create cache directory {}", cache_dir.display()))?;
-        super::prepare_quarantine_root(&cache_dir, &quarantine_dir)?;
-        let refs: Vec<&str> = store_paths.iter().map(String::as_str).collect();
-        super::copy_store_paths_to_cache_controlled(
-            &nix_binary,
-            &super::export_destination(&cache_dir, &private_key_path),
-            &cache_dir,
+    let mut mutation_lock = super::copy_store_paths_to_cache_async(
+        config,
+        mutation_lock,
+        store_paths.to_vec(),
+        export_timeout,
+        Default::default(),
+    )
+    .await?;
+    for store_path in store_paths {
+        let (_, lock) = super::verify_or_quarantine_closure_manifest_async(
+            config,
+            mutation_lock,
             &quarantine_dir,
-            &private_key_path,
-            &refs,
-            export_timeout,
-            &Default::default(),
-        )?;
-        for store_path in &store_paths {
-            super::build_or_quarantine_closure_manifest_with_options(
-                &cache_dir,
-                &quarantine_dir,
-                store_path,
-                None,
-                &public_key,
-                None,
-                true,
-            )?;
-        }
-        Ok(())
-    })
-    .await
-    .context("join workstation cache seed batch export task")?
+            store_path,
+            None,
+            public_key,
+            None,
+            true,
+        )
+        .await?;
+        mutation_lock = lock;
+    }
+    Ok(())
 }
 
 /// Copy one seed's closure into the cache and verify it like a build export.
-/// A closure that fails verification is quarantined and retried later.
+/// A closure that fails verification is quarantined under the exclusive lock
+/// and retried later.
 async fn export(
     config: &AppConfig,
     store_path: &str,
     public_key: &str,
     closure_size_bytes: u64,
 ) -> Result<()> {
-    let _mutation_lock = super::acquire_cache_shared_lock(config).await?;
-    crate::disk::ensure_headroom(
+    let mutation_lock = super::acquire_cache_shared_lock(config).await?;
+    let _headroom = super::HeadroomReservation::reserve(
         &config.cache.root_dir,
         closure_size_bytes,
         "Nest cache seed export",
     )?;
-    let cache_dir = config.cache.root_dir.clone();
     let quarantine_dir = config.paths.data_dir.join("cache-quarantine");
-    let private_key_path = config.cache.private_key_path.clone();
-    let nix_binary = config.build.nix_binary.clone();
     let export_timeout = Duration::from_secs(config.build.timeout_seconds);
-    let store_path = store_path.to_string();
-    let public_key = public_key.to_string();
-    task::spawn_blocking(move || {
-        fs::create_dir_all(&cache_dir)
-            .with_context(|| format!("create cache directory {}", cache_dir.display()))?;
-        super::prepare_quarantine_root(&cache_dir, &quarantine_dir)?;
-        super::copy_store_path_to_cache_controlled(
-            &nix_binary,
-            &super::export_destination(&cache_dir, &private_key_path),
-            &cache_dir,
-            &quarantine_dir,
-            &private_key_path,
-            &store_path,
-            export_timeout,
-            &Default::default(),
-        )?;
-        // Only checked: a seed records no artifact, so nothing to keep.
-        super::build_or_quarantine_closure_manifest_with_options(
-            &cache_dir,
-            &quarantine_dir,
-            &store_path,
-            None,
-            &public_key,
-            None,
-            true,
-        )?;
-        Ok(())
-    })
-    .await
-    .context("join workstation cache seed export task")?
+    let mutation_lock = super::copy_store_paths_to_cache_async(
+        config,
+        mutation_lock,
+        vec![store_path.to_string()],
+        export_timeout,
+        Default::default(),
+    )
+    .await?;
+    // Only checked: a seed records no artifact, so nothing to keep.
+    let _ = super::verify_or_quarantine_closure_manifest_async(
+        config,
+        mutation_lock,
+        &quarantine_dir,
+        store_path,
+        None,
+        public_key,
+        None,
+        true,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Closure NAR sizes for the disk preflight. Best effort: an unknown size

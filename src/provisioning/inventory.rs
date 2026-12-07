@@ -258,6 +258,46 @@ pub(crate) fn revalidate_durable_plan_hardware(
     Ok(())
 }
 
+pub(crate) async fn check_static_duplicate_ip(
+    plan: &SignedInstallPlan,
+    inventory: &NestProvisioningInventory,
+) -> Result<()> {
+    if plan.network.mode != "static" {
+        return Ok(());
+    }
+    let interface = inventory
+        .ethernet_interfaces
+        .iter()
+        .find(|interface| interface.id == plan.network.interface_id && interface.link_up)
+        .ok_or_else(|| anyhow!("approved wired interface is missing or disconnected"))?;
+    let cidr = plan
+        .network
+        .address_cidr
+        .as_deref()
+        .ok_or_else(|| anyhow!("static plan omitted address_cidr"))?;
+    let (address, _) = parse_ipv4_cidr(cidr)?;
+    let duplicate_free = bounded_live_arping_success(
+        &[
+            "-D",
+            "-q",
+            "-c",
+            "2",
+            "-I",
+            &interface.name,
+            &address.to_string(),
+        ],
+        Duration::from_secs(8),
+    )
+    .await
+    .context(
+        "Nest setup media cannot run its network safety check; create a new Nest ISO in Tiaris and try again",
+    )?;
+    if !duplicate_free {
+        bail!("static address is already in use or duplicate detection failed")
+    }
+    Ok(())
+}
+
 pub(crate) async fn preflight_network(
     plan: &SignedInstallPlan,
     inventory: &NestProvisioningInventory,
@@ -308,25 +348,7 @@ pub(crate) async fn preflight_network(
                 bail!("static DNS configuration is invalid")
             }
             let (manage_host, manage_port) = manage_https_endpoint(manage_origin)?;
-            let duplicate_free = bounded_live_arping_success(
-                &[
-                    "-D",
-                    "-q",
-                    "-c",
-                    "2",
-                    "-I",
-                    &interface.name,
-                    &address.to_string(),
-                ],
-                Duration::from_secs(8),
-            )
-            .await
-            .context(
-                "Nest setup media cannot run its network safety check; create a new Nest ISO in Tiaris and try again",
-            )?;
-            if !duplicate_free {
-                bail!("static address is already in use or duplicate detection failed")
-            }
+            check_static_duplicate_ip(plan, inventory).await?;
 
             ensure_static_probe_namespace_available().await?;
             let address_text = address.to_string();

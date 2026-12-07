@@ -42,6 +42,9 @@ const STORE_DIR_PREFIX: &str = "dry-run-store-";
 pub(crate) struct LocalWork {
     would_build: Vec<String>,
     derivations: BTreeMap<String, Value>,
+    /// True when `nix build --dry-run` stderr indicated a substituter or network
+    /// error; callers must not cache `roles()` from a degraded lookup.
+    pub(crate) substituter_degraded: bool,
 }
 
 impl LocalWork {
@@ -216,9 +219,11 @@ async fn dry_run_in_store(
     if !output.status.success() {
         bail!("nix build --dry-run failed: {}", tail(&output.stderr, 500));
     }
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    let substituter_degraded = stderr_suggests_substituter_failure(&stderr_text);
     let mut listing = String::from_utf8_lossy(&output.stdout).into_owned();
     listing.push('\n');
-    listing.push_str(&String::from_utf8_lossy(&output.stderr));
+    listing.push_str(&stderr_text);
     let would_build = would_build_derivations(&listing)?;
     let mut derivations = BTreeMap::new();
     for chunk in would_build.chunks(DERIVATION_SHOW_CHUNK) {
@@ -250,7 +255,24 @@ async fn dry_run_in_store(
     Ok(LocalWork {
         would_build,
         derivations,
+        substituter_degraded,
     })
+}
+
+fn stderr_suggests_substituter_failure(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "warning: error:",
+        "unable to download",
+        "cannot connect",
+        "http error",
+        "http status",
+        "could not resolve",
+        "timed out",
+        "substituter",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// The `.drv` paths of nix's "these N derivations will be built:" block. A
@@ -441,6 +463,7 @@ mod tests {
         let work = LocalWork {
             would_build,
             derivations,
+            substituter_degraded: false,
         };
         assert_eq!(
             work.possible_compiles(),

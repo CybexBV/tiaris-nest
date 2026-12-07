@@ -64,7 +64,7 @@ struct Activity {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct BuildBreakdown {
     pub local_builds_count: u64,
-    pub local_builds_cpu_ms: u64,
+    pub local_builds_elapsed_ms: u64,
     pub substitutions_count: u64,
     pub substitutions_ms: u64,
     pub slowest_builds: Vec<SlowBuild>,
@@ -137,7 +137,7 @@ pub struct InternalJsonParser {
     reported_fetches_done: u64,
     reported_fetches_expected: u64,
     realisation_started_at: Option<Instant>,
-    local_builds_cpu: Duration,
+    local_builds_elapsed: Duration,
     substitutions_duration: Duration,
     slowest_builds: Vec<SlowBuild>,
 }
@@ -177,7 +177,7 @@ impl InternalJsonParser {
     pub fn breakdown(&self) -> BuildBreakdown {
         BuildBreakdown {
             local_builds_count: self.reported_builds_done.max(self.observed_builds_done),
-            local_builds_cpu_ms: u64::try_from(self.local_builds_cpu.as_millis())
+            local_builds_elapsed_ms: u64::try_from(self.local_builds_elapsed.as_millis())
                 .unwrap_or(u64::MAX),
             substitutions_count: self.reported_fetches_done.max(self.observed_fetches_done),
             substitutions_ms: u64::try_from(self.substitutions_duration.as_millis())
@@ -270,7 +270,7 @@ impl InternalJsonParser {
             match activity.activity_type {
                 ACT_BUILD => {
                     self.observed_builds_done = self.observed_builds_done.saturating_add(1);
-                    self.local_builds_cpu = self.local_builds_cpu.saturating_add(elapsed);
+                    self.local_builds_elapsed = self.local_builds_elapsed.saturating_add(elapsed);
                     if !activity.build_name.is_empty() {
                         let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                         self.record_slow_build(activity.build_name, duration_ms);

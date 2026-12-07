@@ -64,8 +64,8 @@ impl StageTimings {
             json!(breakdown.local_builds_count),
         );
         self.values.insert(
-            "local_builds_cpu_ms".into(),
-            json!(breakdown.local_builds_cpu_ms),
+            "local_builds_elapsed_ms".into(),
+            json!(breakdown.local_builds_elapsed_ms),
         );
         self.values.insert(
             "substitutions_count".into(),

@@ -798,6 +798,18 @@ async fn prepare_approved_plan(
                     error,
                 )
             })?;
+    } else {
+        // Even on the fast path, re-run duplicate-IP detection for static plans
+        // right before disk preparation in case another host claimed the address.
+        inventory::check_static_duplicate_ip(plan, &fresh_inventory)
+            .await
+            .map_err(|error| {
+                PreDestructiveFailure::new(
+                    "network_preflight_failed",
+                    "Nest could not verify the approved wired network before disk preparation.",
+                    error,
+                )
+            })?;
     }
     Ok((fresh_inventory, staged))
 }

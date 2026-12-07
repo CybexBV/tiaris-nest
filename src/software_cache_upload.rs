@@ -853,15 +853,17 @@ impl Session<'_> {
             })
             .collect();
 
+        let limiter = (self.uploader.bytes_per_second > 0).then(|| {
+            std::sync::Arc::new(SharedBandwidthLimiter::new(self.uploader.bytes_per_second))
+        });
+
         // Upload the first pending item alone as a canary to catch auth,
         // quota, or transport errors before opening concurrent transfers.
         if let Some((index, path)) = pending.pop_front() {
             if !self.still_granted(id, grant.expires) {
                 return Ok(GrantOutcome::Gone);
             }
-            let outcome = self
-                .upload_path(id, &path, self.uploader.bytes_per_second)
-                .await;
+            let outcome = self.upload_path(id, &path, limiter.clone()).await;
             let recorded = match outcome {
                 ItemOutcome::Uploaded(bytes) => {
                     self.update(id, |state| {
@@ -889,11 +891,6 @@ impl Session<'_> {
 
         if !pending.is_empty() {
             let concurrency = UPLOAD_CONCURRENCY.min(pending.len()).max(1);
-            let per_worker_rate = if self.uploader.bytes_per_second == 0 {
-                0
-            } else {
-                (self.uploader.bytes_per_second / concurrency as u64).max(1)
-            };
             let mut in_flight = tokio::task::JoinSet::new();
             let mut batch_uploaded: Vec<(u32, u64)> = Vec::new();
             let mut batch_failed: Vec<(u32, String)> = Vec::new();
@@ -913,6 +910,7 @@ impl Session<'_> {
                     let base = self.destination.base.clone();
                     let cache_root = self.uploader.cache_root.clone();
                     let grant_id = id.to_string();
+                    let worker_limiter = limiter.clone();
                     in_flight.spawn(async move {
                         let outcome = upload_path_standalone(
                             &client,
@@ -921,7 +919,7 @@ impl Session<'_> {
                             &cache_root,
                             &grant_id,
                             &path,
-                            per_worker_rate,
+                            worker_limiter,
                         )
                         .await;
                         (index, outcome)
@@ -1057,7 +1055,12 @@ impl Session<'_> {
     }
 
     /// NAR, then narinfo, of one granted store path from the Nest cache.
-    async fn upload_path(&self, id: &str, path: &GrantPath, bytes_per_second: u64) -> ItemOutcome {
+    async fn upload_path(
+        &self,
+        id: &str,
+        path: &GrantPath,
+        limiter: Option<std::sync::Arc<SharedBandwidthLimiter>>,
+    ) -> ItemOutcome {
         upload_path_standalone(
             self.client,
             &self.credentials.token,
@@ -1065,7 +1068,7 @@ impl Session<'_> {
             &self.uploader.cache_root,
             id,
             path,
-            bytes_per_second,
+            limiter,
         )
         .await
     }
@@ -1078,7 +1081,7 @@ async fn upload_path_standalone(
     cache_root: &Path,
     id: &str,
     path: &GrantPath,
-    bytes_per_second: u64,
+    limiter: Option<std::sync::Arc<SharedBandwidthLimiter>>,
 ) -> ItemOutcome {
     let Some(hash) = store_hash(&path.store_path) else {
         return ItemOutcome::Refused("invalid_store_path".into());
@@ -1115,17 +1118,7 @@ async fn upload_path_standalone(
         Err(_) => return ItemOutcome::Refused("not_in_cache".into()),
     };
     let nar_url = format!("{base}/{}", path.nar_url);
-    match put_file_standalone(
-        client,
-        token,
-        id,
-        &nar_url,
-        nar,
-        path.file_size,
-        bytes_per_second,
-    )
-    .await
-    {
+    match put_file_standalone(client, token, id, &nar_url, nar, path.file_size, limiter).await {
         ItemOutcome::Uploaded(_) => {}
         other => return other,
     }
@@ -1147,7 +1140,7 @@ async fn upload_path_standalone(
     }
 }
 
-/// PUT exactly `size` bytes of `file` at the upload rate.
+/// PUT exactly `size` bytes of `file` at the shared upload rate.
 async fn put_file_standalone(
     client: &reqwest::Client,
     token: &str,
@@ -1155,9 +1148,9 @@ async fn put_file_standalone(
     url: &str,
     file: fs::File,
     size: u64,
-    bytes_per_second: u64,
+    limiter: Option<std::sync::Arc<SharedBandwidthLimiter>>,
 ) -> ItemOutcome {
-    let reader = Throttled::new(tokio::fs::File::from_std(file).take(size), bytes_per_second);
+    let reader = Throttled::new(tokio::fs::File::from_std(file).take(size), limiter);
     let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::with_capacity(
         reader,
         64 * 1024,
@@ -1233,23 +1226,58 @@ fn narinfo_matches(narinfo: &crate::cache::CachedNarInfo, path: &GrantPath) -> b
         && narinfo.references == references
 }
 
-/// An `AsyncRead` that yields at most `rate` bytes per second (with one
-/// second of burst).
+/// Token-bucket rate limiter shared across concurrent upload workers so
+/// aggregate upload bandwidth stays bounded while the remaining active
+/// worker(s) can consume full configured bandwidth as peers finish.
+struct SharedBandwidthLimiter {
+    rate: u64,
+    state: std::sync::Mutex<(Instant, f64)>,
+}
+
+impl SharedBandwidthLimiter {
+    fn new(rate: u64) -> Self {
+        let rate = rate.max(1);
+        Self {
+            rate,
+            state: std::sync::Mutex::new((Instant::now(), rate as f64)),
+        }
+    }
+
+    fn available(&self, max_bytes: usize) -> Result<usize, Duration> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(guard.0).as_secs_f64();
+        guard.0 = now;
+        guard.1 = (guard.1 + elapsed * self.rate as f64).min(self.rate as f64);
+        if guard.1 >= 1.0 {
+            let budget = (guard.1.floor() as usize).min(max_bytes).max(1);
+            Ok(budget)
+        } else {
+            let target = (self.rate as f64 * 0.02).clamp(1.0, max_bytes.max(1) as f64);
+            let need = (target - guard.1) / self.rate as f64;
+            Err(Duration::from_secs_f64(need.max(0.001)))
+        }
+    }
+
+    fn consume(&self, bytes: usize) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 -= bytes as f64;
+    }
+}
+
+/// An `AsyncRead` bounded by a [`SharedBandwidthLimiter`] (with one second of
+/// burst), or unbounded when `limiter` is `None`.
 struct Throttled<R> {
     inner: R,
-    rate: u64,
-    started: Instant,
-    sent: u64,
+    limiter: Option<std::sync::Arc<SharedBandwidthLimiter>>,
     wait: Option<Pin<Box<Sleep>>>,
 }
 
 impl<R> Throttled<R> {
-    fn new(inner: R, rate: u64) -> Self {
+    fn new(inner: R, limiter: Option<std::sync::Arc<SharedBandwidthLimiter>>) -> Self {
         Self {
             inner,
-            rate: rate.max(1),
-            started: Instant::now(),
-            sent: 0,
+            limiter,
             wait: None,
         }
     }
@@ -1262,30 +1290,31 @@ impl<R: AsyncRead + Unpin> AsyncRead for Throttled<R> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        let Some(limiter) = this.limiter.as_ref() else {
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        };
         loop {
             if let Some(wait) = this.wait.as_mut() {
                 ready!(wait.as_mut().poll(cx));
                 this.wait = None;
             }
-            let allowed =
-                (this.rate as f64 * this.started.elapsed().as_secs_f64()) as u64 + this.rate;
-            if this.sent < allowed {
-                let budget = usize::try_from(allowed - this.sent)
-                    .unwrap_or(usize::MAX)
-                    .min(buf.remaining());
-                let read = {
-                    let mut limited = buf.take(budget);
-                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut limited))?;
-                    limited.filled().len()
-                };
-                // SAFETY: `limited` filled these bytes of `buf`'s unfilled part.
-                unsafe { buf.assume_init(read) };
-                buf.advance(read);
-                this.sent += read as u64;
-                return Poll::Ready(Ok(()));
+            match limiter.available(buf.remaining()) {
+                Ok(budget) => {
+                    let read = {
+                        let mut limited = buf.take(budget);
+                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut limited))?;
+                        limited.filled().len()
+                    };
+                    // SAFETY: `limited` filled these bytes of `buf`'s unfilled part.
+                    unsafe { buf.assume_init(read) };
+                    buf.advance(read);
+                    limiter.consume(read);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(delay) => {
+                    this.wait = Some(Box::pin(sleep(delay)));
+                }
             }
-            let behind = (this.sent - allowed + 1) as f64 / this.rate as f64;
-            this.wait = Some(Box::pin(sleep(Duration::from_secs_f64(behind))));
         }
     }
 }

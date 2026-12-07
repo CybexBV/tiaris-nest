@@ -1715,7 +1715,8 @@ async fn evaluate_commit_in(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&pin_cache_key)
-        .cloned();
+        .filter(|(cached_at, _)| cached_at.elapsed() < PIN_ROLES_TTL)
+        .map(|(_, roles)| roles.clone());
     let dry_run_store = match local_work::DryRunStore::create(&config.build.work_dir).await {
         Ok(store) => store,
         Err(error) => {
@@ -1727,6 +1728,7 @@ async fn evaluate_commit_in(
         }
     };
     let mut known_roles = cached_pin_roles.clone().unwrap_or_default();
+    let mut pin_substituter_degraded = false;
     let mut possible_compiles = Vec::new();
     let mut failed_reference: Option<String> = None;
     for reference in &references {
@@ -1759,6 +1761,9 @@ async fn evaluate_commit_in(
                     "checked a reference"
                 );
                 if let Some(pin_work) = pin_work {
+                    if pin_work.substituter_degraded {
+                        pin_substituter_degraded = true;
+                    }
                     known_roles.extend(pin_work.roles());
                 }
                 possible_compiles.extend(compiles);
@@ -1776,14 +1781,17 @@ async fn evaluate_commit_in(
     if let Some(reference) = failed_reference {
         return Ok(blocked(REASON_EVALUATION_FAILED, vec![reference]));
     }
-    if cached_pin_roles.is_none() {
+    if cached_pin_roles.is_none() && !pin_substituter_degraded {
         let mut cache = cached_pin_roles_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if cache.len() >= 8 {
             cache.clear();
         }
-        cache.insert(pin_cache_key, known_roles.clone());
+        cache.insert(
+            pin_cache_key,
+            (std::time::Instant::now(), known_roles.clone()),
+        );
     }
     let mut compiles = Vec::new();
     for (role, name) in possible_compiles {
@@ -1798,9 +1806,11 @@ async fn evaluate_commit_in(
     })
 }
 
+const PIN_ROLES_TTL: Duration = Duration::from_secs(6 * 3600);
+
 /// The shipped reference Blueprints (`deploy/nixos/reference-blueprints/<name>`).
 type PinRolesKey = (String, String, String, Vec<String>);
-type PinRolesCache = std::collections::HashMap<PinRolesKey, BTreeSet<String>>;
+type PinRolesCache = std::collections::HashMap<PinRolesKey, (std::time::Instant, BTreeSet<String>)>;
 
 fn cached_pin_roles_map() -> &'static std::sync::Mutex<PinRolesCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<PinRolesCache>> = std::sync::OnceLock::new();
