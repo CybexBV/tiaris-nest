@@ -649,3 +649,92 @@ async fn nearby_small_members_coalesce_into_one_range_request_and_report_progres
     verify_staged_file(&target, limit, &fixture, &cache, &present, &mut None).unwrap();
     fs::remove_dir_all(inbox).unwrap();
 }
+
+#[tokio::test]
+async fn verified_staged_members_serves_verified_entries_over_loopback() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let extra_path = format!("/nix/store/{}-streamed", "7".repeat(32));
+    // Larger than INLINE_LIMIT (256 KiB) to exercise streaming NAR reads too.
+    let big_payload = noise(&mut state, 320_000);
+    let mut fixture = Fixture::with(&[(extra_path.as_str(), big_payload)]);
+    let tar = fixture.tar();
+    let archive = raw_frame(&tar);
+    fixture.bind(&archive);
+    let key = fixture.key.verifying_key();
+    let manifest = fixture.verify(&archive).unwrap();
+    let present: Present = manifest
+        .store_paths
+        .iter()
+        .take(2)
+        .map(|path| (path.path.clone(), path.nar_hash.clone()))
+        .collect();
+    let (url, _, server) = serve(archive.clone(), true, false, 0).await;
+    let inbox = temporary("tiaris-members-loopback");
+    let mut plan = plan(&fixture.release, &key, &url, true, &inbox, &present)
+        .await
+        .unwrap()
+        .unwrap();
+    plan.source.pause = Duration::ZERO;
+    let target = inbox.join("loopback.members.tar");
+    stage(&plan, &target).await.unwrap();
+    server.abort();
+
+    let (file, limit) = open_staged(&target, &fixture.release).unwrap();
+    let staged = closure::verify_staged_stream(file, limit, &fixture.release, &key, &present)
+        .expect("verify staged stream");
+    let loopback = staged.serve_loopback().await.expect("start loopback cache");
+    let client = reqwest::Client::new();
+
+    // nix-cache-info
+    let cache_info = client
+        .get(format!("{}/nix-cache-info", loopback.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cache_info.status(), reqwest::StatusCode::OK);
+    assert!(
+        cache_info
+            .text()
+            .await
+            .unwrap()
+            .contains("StoreDir: /nix/store")
+    );
+
+    // Verified narinfo and streamed nar.zst for the carried member
+    let extra_entry = manifest
+        .store_paths
+        .iter()
+        .find(|entry| entry.path == extra_path)
+        .unwrap();
+    let narinfo_resp = client
+        .get(format!("{}/{}", loopback.url, extra_entry.narinfo))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(narinfo_resp.status(), reqwest::StatusCode::OK);
+    let narinfo_body = narinfo_resp.text().await.unwrap();
+    let nar_url = narinfo_body
+        .lines()
+        .find_map(|line| line.strip_prefix("URL: "))
+        .unwrap()
+        .trim();
+    let nar_resp = client
+        .get(format!("{}/{}", loopback.url, nar_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nar_resp.status(), reqwest::StatusCode::OK);
+    let nar_bytes = nar_resp.bytes().await.unwrap();
+    assert!(!nar_bytes.is_empty());
+
+    // Unknown and non-narinfo root paths return 404
+    let missing = client
+        .get(format!("{}/manifest.json", loopback.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    loopback.finish(&staged).await.expect("finish loopback");
+    fs::remove_dir_all(inbox).unwrap();
+}

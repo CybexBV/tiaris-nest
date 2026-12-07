@@ -34,10 +34,14 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::Poll,
     time::Duration,
 };
+use tokio::sync::Semaphore;
 
 const FRAME: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
 const BLOCK: u64 = 128 * 1024;
@@ -46,7 +50,7 @@ const BLOCK: u64 = 128 * 1024;
 /// manifest, 0.6 MiB of it, comes first).
 const METADATA_STEP: u64 = 1024 * 1024;
 /// Members or coalesced batches fetched at once.
-const AT_ONCE: usize = 4;
+const AT_ONCE: usize = 8;
 /// Coalesce adjacent/nearby small wanted members into one Range request up to
 /// this combined tar span and inter-member gap, eliminating hundreds of tiny
 /// round trips while keeping unwanted gap transfer minimal.
@@ -452,6 +456,7 @@ fn next_metadata_want(prefix: &[u8], want: u64, tar_bytes: u64) -> u64 {
         .min(MAX_METADATA)
 }
 
+#[derive(Clone)]
 struct Wanted {
     name: String,
     /// The tar offset of its header.
@@ -463,7 +468,7 @@ struct Wanted {
 pub struct Plan {
     source: Source,
     prefix: Vec<u8>,
-    metadata: Metadata,
+    metadata: Arc<Metadata>,
     wanted: Vec<Wanted>,
     /// The members it leaves out, each with its signed NAR hash.
     present: Present,
@@ -621,7 +626,7 @@ async fn plan_from(
     Ok(Some(Plan {
         source,
         prefix,
-        metadata,
+        metadata: Arc::new(metadata),
         wanted,
         present,
         partial: partial_path(inbox, release),
@@ -680,7 +685,7 @@ pub async fn stage_with_progress(
     on_progress: &(dyn Fn(u64, u64) + Send + Sync),
 ) -> Result<()> {
     let partial = &plan.partial;
-    let file = open_partial(partial)?;
+    let file = Arc::new(open_partial(partial)?);
     let slots = plan.slots()?;
     let done = resume(&file, plan, &slots)?;
     let mut initial = plan.prefix.len() as u64;
@@ -700,12 +705,23 @@ pub async fn stage_with_progress(
     }
     let progress = AtomicU64::new(initial.min(plan.bytes));
     on_progress(progress.load(Ordering::Relaxed), plan.bytes);
+    let verify_limit = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(2, 8);
+    let verify_semaphore = Arc::new(Semaphore::new(verify_limit));
     let batches = coalesce_batches(pending);
     let fetches: Vec<Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>> = batches
         .into_iter()
         .map(|batch| {
-            Box::pin(fetch_batch(plan, &file, batch, &progress, on_progress))
-                as Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>
+            Box::pin(fetch_batch(
+                plan,
+                Arc::clone(&file),
+                Arc::clone(&verify_semaphore),
+                batch,
+                &progress,
+                on_progress,
+            )) as Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>
         })
         .collect();
     let mut keep_trying = None;
@@ -791,7 +807,8 @@ fn coalesce_batches(items: Vec<BatchItem<'_>>) -> Vec<Batch<'_>> {
 /// Fetch one member or coalesced batch into each member's slot and verify every member.
 async fn fetch_batch(
     plan: &Plan,
-    file: &File,
+    file: Arc<File>,
+    verify_semaphore: Arc<Semaphore>,
     batch: Batch<'_>,
     progress: &AtomicU64,
     on_progress: &(dyn Fn(u64, u64) + Send + Sync),
@@ -829,10 +846,27 @@ async fn fetch_batch(
         })
         .await?;
     for item in &batch.items {
-        verify_entry(file, item.slot, item.wanted, plan)?;
-        let padding = item.file_size.div_ceil(512) * 512 - item.file_size;
+        let permit = verify_semaphore
+            .acquire()
+            .await
+            .map_err(|_| anyhow!("member verification semaphore closed"))?;
+        let verify_file = Arc::clone(&file);
+        let verify_metadata = Arc::clone(&plan.metadata);
+        let wanted = item.wanted.clone();
+        let slot = item.slot;
+        let file_size = item.file_size;
+        let padding = file_size.div_ceil(512) * 512 - file_size;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            verify_entry_with_metadata(&verify_file, slot, &wanted, &verify_metadata)?;
+            if padding > 0 {
+                verify_file.write_all_at(&vec![0; padding as usize], slot + 512 + file_size)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| anyhow!("member verification worker failed: {error}"))??;
+        drop(permit);
         if padding > 0 {
-            file.write_all_at(&vec![0; padding as usize], item.slot + 512 + item.file_size)?;
             let total_received = progress
                 .fetch_add(padding, Ordering::Relaxed)
                 .saturating_add(padding)
@@ -950,7 +984,19 @@ impl Read for At<'_> {
 /// The entry at `at` is `wanted`'s: its header, then its payload as its
 /// signed NARInfo says.
 fn verify_entry(file: &File, at: u64, wanted: &Wanted, plan: &Plan) -> Result<()> {
-    let info = plan.info(wanted)?;
+    verify_entry_with_metadata(file, at, wanted, &plan.metadata)
+}
+
+fn verify_entry_with_metadata(
+    file: &File,
+    at: u64,
+    wanted: &Wanted,
+    metadata: &Metadata,
+) -> Result<()> {
+    let info = metadata
+        .infos
+        .get(&wanted.name)
+        .ok_or_else(|| anyhow!("planned member without its NARInfo"))?;
     let mut raw = [0; 512];
     file.read_exact_at(&mut raw, at)?;
     let (name, length, directory, _) = closure::header(&raw)?;
@@ -962,7 +1008,7 @@ fn verify_entry(file: &File, at: u64, wanted: &Wanted, plan: &Plan) -> Result<()
         file,
         position: at + 512,
     };
-    plan.metadata
+    metadata
         .verify_payload(info, payload.take(length), None)
         .map_err(|error| error.context("a fetched closure member does not verify"))
 }
