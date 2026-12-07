@@ -26,7 +26,7 @@ use crate::{
     config::{AppConfig, BuildTargetConfig, pinned_nixpkgs_revision},
     db, manage_source,
     models::BuildJob,
-    nix_log::InternalJsonParser,
+    nix_log::{BuildBreakdown, InternalJsonParser},
     protected_material,
     redact::{contains_sensitive_key_value, redact_sensitive_key_values},
     subprocess::{PIPE_DRAIN_TIMEOUT, ProcessGroup, run_bounded_command},
@@ -712,9 +712,9 @@ async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
     .await?;
     let oom_kills_before = cgroup_oom_kill_count();
     timings.finish("preparing");
-    let (outcome, realisation_started_at) =
+    let (outcome, realisation_started_at, breakdown) =
         run_nix_build(&state.db, &job, &command, &log, &state.config).await?;
-    timings.finish_nix_build(realisation_started_at);
+    timings.finish_nix_build(realisation_started_at, &breakdown);
     let oom_kills_after = cgroup_oom_kill_count();
     let logs = log.snapshot().await;
     match outcome {
@@ -2470,15 +2470,22 @@ fn blueprint_nix_build_command_with_nixpkgs_nar_hash(
             .manage_source_revision
             .as_deref()
             .expect("validated installer target Tiaris revision");
-        Some(
-            manage_source::verify_revision(
-                &config.build.manage_source_url_template,
-                revision,
-                config.workstation_netboot.allow_private_release_urls,
-            )
-            .context("verify packaged Tiaris source for installer target")?
-            .url,
+        let verified = manage_source::verify_revision(
+            &config.build.manage_source_url_template,
+            revision,
+            config.workstation_netboot.allow_private_release_urls,
         )
+        .context("verify packaged Tiaris source for installer target")?;
+        let url = match manage_source::cached_unpacked_nar_hash(&config.build.nix_binary, &verified)
+        {
+            Some(nar_hash) => format!(
+                "{}?narHash={}",
+                verified.url,
+                urlencoding::encode(&nar_hash)
+            ),
+            None => verified.url,
+        };
+        Some(url)
     } else {
         None
     };
@@ -2684,22 +2691,25 @@ fn nest_nixos_flake(
   outputs = {{ self, nixpkgs, manage }}:
     let
       system = "{system}";
-      pkgs = import nixpkgs {{ inherit system; }};
-      # Keep the shared protocol files and source layout required by this
-      # signed runtime's agent, using the same recipe as its netboot bundle.
-      tiarisAgent = import (manage + "/deploy/nixos/tiaris-agent-package.nix") {{
-        inherit pkgs;
-        repoRoot = manage;
-      }};
     in {{
       packages.${{system}}.desktop-experience =
         (nixpkgs.lib.nixosSystem {{
           inherit system;
           specialArgs = {{
             manageSource = manage;
-            inherit tiarisAgent;
           }};
-          modules = [ ./configuration.nix ];
+          modules = [
+            ({{ pkgs, ... }}: {{
+              # Keep the shared protocol files and source layout required by this
+              # signed runtime's agent, reusing the NixOS module's own pkgs instead
+              # of evaluating a second `import nixpkgs`.
+              _module.args.tiarisAgent = import (manage + "/deploy/nixos/tiaris-agent-package.nix") {{
+                inherit pkgs;
+                repoRoot = manage;
+              }};
+            }})
+            ./configuration.nix
+          ];
         }}).config.system.build.toplevel;
     }};
 }}
@@ -2886,7 +2896,7 @@ async fn run_nix_build(
     command: &NixBuildCommand,
     log: &SharedLog,
     config: &AppConfig,
-) -> Result<(ProcessOutcome, Option<Instant>)> {
+) -> Result<(ProcessOutcome, Option<Instant>, BuildBreakdown)> {
     if let Some(parent) = command.out_link.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -3035,8 +3045,11 @@ async fn run_nix_build(
         Err(_) => bail!("nix build output pipes remained open after child exit"),
     }
     db::update_build_job_logs(pool, job.id, &log.snapshot().await).await?;
-    let realisation_started_at = progress.lock().await.realisation_started_at();
-    Ok((outcome, realisation_started_at))
+    let parser = progress.lock().await;
+    let realisation_started_at = parser.realisation_started_at();
+    let breakdown = parser.breakdown();
+    drop(parser);
+    Ok((outcome, realisation_started_at, breakdown))
 }
 
 async fn inspect_build_output(

@@ -92,25 +92,16 @@ shutil.copyfile(*paths)
             text=True, capture_output=True, timeout=60)
         return SimpleResult(result, time.monotonic() - started, log.read_text().splitlines(), control, netplan)
 
-    def test_dhcp_retries_while_networkd_reconfigures_the_link(self):
-        # v0.2.77: the only request ran during the lease reset and failed boot.
-        result = self.guard(dhcp4=True, approved_failures=2)
+    def test_dhcp_skips_blocking_tiaris_probe_and_clears_stale_fallback_marker(self):
+        # DHCP has no fallback profile to switch to, so the guard must not
+        # block boot waiting on Tiaris when the internet is down.
+        result = self.guard(dhcp4=True, approved_failures=-1)
         self.assertEqual(result.process.returncode, 0, result.process.stderr)
-        self.assertEqual(result.log, ['activated', 'curl 1', 'curl 1', 'curl 1'])
+        self.assertEqual(result.log, ['activated'])
+        self.assertLess(result.elapsed, 5)
         self.assertEqual(sorted(p.name for p in result.control.iterdir()),
                          ['install-plan.json', 'netplan-approved.json', 'netplan-dhcp-fallback.json',
                           'provisioning-state.json'])
-        self.assertEqual(json.loads((result.netplan / '90-tiaris-nest.yaml').read_text()), fixture_plan(True))
-
-    def test_dhcp_without_tiaris_keeps_the_approved_profile_and_lets_the_nest_start(self):
-        # A restart during an internet fault: the wait is bounded and the unit
-        # succeeds, so the Nest service starts and reports the silence itself.
-        result = self.guard(dhcp4=True, approved_failures=-1,
-                            replacements={'management_reachable 30': 'management_reachable 3'})
-        self.assertEqual(result.process.returncode, 0, result.process.stderr)
-        self.assertGreaterEqual(result.log.count('curl 1'), 2)
-        self.assertEqual(result.log.count('activated'), 1)
-        self.assertLess(result.elapsed, 10)
         self.assertEqual(json.loads((result.netplan / '90-tiaris-nest.yaml').read_text()), fixture_plan(True))
         self.assertFalse((result.control / 'network-fallback-active').exists())
 
@@ -164,7 +155,7 @@ shutil.copyfile(*paths)
 
     def test_legacy_recorded_origin_probes_the_build_origin(self):
         # A Nest installed for manage.cybex.net boots a manage.tiaris.com build.
-        result = self.guard(dhcp4=True, approved_failures=0, stored_origin=LEGACY_ORIGIN)
+        result = self.guard(dhcp4=False, approved_failures=0, stored_origin=LEGACY_ORIGIN)
         self.assertEqual(result.process.returncode, 0, result.process.stderr)
         self.assertEqual(result.log, ['activated', 'curl 1'])
         self.assertEqual(json.loads((result.control / 'provisioning-state.json').read_text()),

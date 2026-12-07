@@ -99,15 +99,34 @@ pub struct NestProvisioningInventory {
 }
 
 pub(crate) async fn collect_inventory() -> Result<NestProvisioningInventory> {
+    collect_inventory_inner(true).await
+}
+
+/// Fast hardware/interface inventory for post-approval revalidation checks:
+/// omits volatile `smartctl` probes (which are excluded from `hardware_digest`
+/// and `revalidate_plan_hardware`).
+pub(crate) async fn collect_inventory_for_recheck() -> Result<NestProvisioningInventory> {
+    collect_inventory_inner(false).await
+}
+
+async fn collect_inventory_inner(include_smart: bool) -> Result<NestProvisioningInventory> {
     let mut ethernet_interfaces = collect_ethernet_interfaces().await?;
     ethernet_interfaces.sort_by(|left, right| left.id.cmp(&right.id));
     let (mut disks, disks_without_serial) = collect_disks().await?;
     disks.sort_by(|left, right| left.id.cmp(&right.id));
     let mut disk_smart_health = BTreeMap::new();
-    for disk in &disks {
-        if disk.eligible {
-            if let Some(health) = probe_disk_smart_health(&disk.path).await {
-                disk_smart_health.insert(disk.id.clone(), health);
+    if include_smart {
+        let mut smart_tasks = tokio::task::JoinSet::new();
+        for disk in &disks {
+            if disk.eligible {
+                let id = disk.id.clone();
+                let path = disk.path.clone();
+                smart_tasks.spawn(async move { (id, probe_disk_smart_health(&path).await) });
+            }
+        }
+        while let Some(joined) = smart_tasks.join_next().await {
+            if let Ok((id, Some(health))) = joined {
+                disk_smart_health.insert(id, health);
             }
         }
     }

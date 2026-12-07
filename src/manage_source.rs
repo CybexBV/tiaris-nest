@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::{
     fs::{self, File, OpenOptions},
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -32,6 +34,67 @@ pub struct VerifiedManageSource {
     pub url: String,
     pub sha256: String,
     pub size_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct VerifiedArchiveKey {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+fn verified_archive_cache() -> &'static Mutex<HashMap<VerifiedArchiveKey, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<VerifiedArchiveKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn unpacked_nar_hash_cache() -> &'static Mutex<HashMap<(String, String), String>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Resolve and cache the unpacked directory `narHash` (SRI sha256) of a verified
+/// `tarball+file://` source archive so Nix flakes skip unpacking and re-hashing
+/// the tarball on subsequent cohort builds. Returns `None` if `nix` is absent
+/// or cannot prefetch, letting callers fall back to the plain URL.
+pub fn cached_unpacked_nar_hash(
+    nix_binary: &str,
+    verified: &VerifiedManageSource,
+) -> Option<String> {
+    let key = (verified.url.clone(), verified.sha256.clone());
+    if let Some(existing) = unpacked_nar_hash_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Some(existing);
+    }
+    let output = crate::nix_command::std_command(nix_binary)
+        .args(["flake", "prefetch", "--json", &verified.url])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let nar_hash = parsed
+        .get("hash")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| crate::build::valid_nar_hash(value))?
+        .to_string();
+    let mut cache = unpacked_nar_hash_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 32 {
+        cache.clear();
+    }
+    cache.insert(key, nar_hash.clone());
+    Some(nar_hash)
 }
 
 pub fn normalize_url_template(value: &str, allow_private_fixture: bool) -> Result<String> {
@@ -109,18 +172,41 @@ pub fn verify_revision(
     }
 
     let mut archive = open_verified_file(&archive_path, owner_uid, owner_gid, MAX_ARCHIVE_BYTES)?;
-    let archive_size = archive
+    let archive_meta = archive
         .metadata()
-        .context("inspect packaged Tiaris source archive")?
-        .len();
+        .context("inspect packaged Tiaris source archive")?;
+    let archive_size = archive_meta.len();
     if archive_size != metadata.size_bytes {
         bail!("packaged Tiaris source archive size does not match its metadata");
     }
-    let mut hasher = Sha256::new();
-    let copied =
-        std::io::copy(&mut archive, &mut hasher).context("hash packaged Tiaris source archive")?;
-    if copied != metadata.size_bytes || hex::encode(hasher.finalize()) != metadata.sha256 {
-        bail!("packaged Tiaris source archive SHA-256 does not match its metadata");
+    let cache_key = VerifiedArchiveKey {
+        dev: archive_meta.dev(),
+        ino: archive_meta.ino(),
+        len: archive_meta.len(),
+        mtime: archive_meta.mtime(),
+        mtime_nsec: archive_meta.mtime_nsec(),
+        ctime: archive_meta.ctime(),
+        ctime_nsec: archive_meta.ctime_nsec(),
+    };
+    let already_verified = verified_archive_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .is_some_and(|cached_sha| cached_sha == &metadata.sha256);
+    if !already_verified {
+        let mut hasher = Sha256::new();
+        let copied = std::io::copy(&mut archive, &mut hasher)
+            .context("hash packaged Tiaris source archive")?;
+        if copied != metadata.size_bytes || hex::encode(hasher.finalize()) != metadata.sha256 {
+            bail!("packaged Tiaris source archive SHA-256 does not match its metadata");
+        }
+        let mut cache = verified_archive_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(cache_key, metadata.sha256.clone());
     }
 
     Ok(VerifiedManageSource {

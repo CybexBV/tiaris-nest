@@ -693,6 +693,8 @@ pub(crate) async fn create_state_partition_first(
         "mkfs.ext4",
         &[
             "-F",
+            "-E",
+            "nodiscard",
             "-L",
             "TIARIS_STATE",
             state_partition

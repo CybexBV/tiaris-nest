@@ -71,6 +71,16 @@ async fn acquire_cache_mutation_lock(config: &AppConfig) -> Result<CacheMutation
         .context("join cache mutation lock task")?
 }
 
+/// Shared cross-process lease (`LOCK_SH`) for additive cache operations
+/// (exports, replica imports, seed checks/exports). Multiple additive writers
+/// run concurrently while still excluding destructive retention/sweeps (`LOCK_EX`).
+async fn acquire_cache_shared_lock(config: &AppConfig) -> Result<CacheMutationLock> {
+    let cache_root = config.cache.root_dir.clone();
+    task::spawn_blocking(move || acquire_cache_shared_lock_blocking(&cache_root))
+        .await
+        .context("join shared cache lock task")?
+}
+
 async fn try_acquire_cache_mutation_lock(config: &AppConfig) -> Result<Option<CacheMutationLock>> {
     let cache_root = config.cache.root_dir.clone();
     task::spawn_blocking(move || try_acquire_cache_mutation_lock_blocking(&cache_root))
@@ -79,9 +89,20 @@ async fn try_acquire_cache_mutation_lock(config: &AppConfig) -> Result<Option<Ca
 }
 
 fn acquire_cache_mutation_lock_blocking(cache_root: &Path) -> Result<CacheMutationLock> {
+    acquire_cache_lock_blocking(cache_root, libc::LOCK_EX)
+}
+
+fn acquire_cache_shared_lock_blocking(cache_root: &Path) -> Result<CacheMutationLock> {
+    acquire_cache_lock_blocking(cache_root, libc::LOCK_SH)
+}
+
+fn acquire_cache_lock_blocking(
+    cache_root: &Path,
+    operation: libc::c_int,
+) -> Result<CacheMutationLock> {
     let lock = open_cache_mutation_lock(cache_root)?;
     loop {
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        if unsafe { libc::flock(lock.as_raw_fd(), operation) } == 0 {
             return Ok(CacheMutationLock(lock));
         }
         let error = io::Error::last_os_error();
@@ -430,7 +451,7 @@ pub async fn export_output(
     if !config.cache.enabled {
         bail!("Nest Cache is disabled");
     }
-    let mutation_lock = acquire_cache_mutation_lock(config).await?;
+    let mutation_lock = acquire_cache_shared_lock(config).await?;
     if db::protected_build_job_remediation_exists(pool, job.id).await? {
         bail!("build is quarantined by the protected-material boundary");
     }
@@ -474,13 +495,14 @@ pub async fn export_output(
         let copy = copy_started.elapsed();
         let cache_info = read_nix_cache_info(&cache_dir)?;
         let manifest_started = Instant::now();
-        let verified = build_or_quarantine_closure_manifest(
+        let verified = build_or_quarantine_closure_manifest_with_options(
             &cache_dir,
             &quarantine_dir,
             &store_path,
             evaluated_derivation.as_deref(),
             &public_key,
             recorded_manifest.as_ref(),
+            true,
         )?;
         let timings = ExportTimings {
             copy,
@@ -559,6 +581,8 @@ pub struct ReplicaClosureSummary {
 const REPLICA_NARINFO_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLICA_NAR_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const REPLICA_MAX_MEMBERS: usize = 200_000;
+const REPLICA_CONCURRENCY: usize = 10;
+static REPLICA_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Mirror a verified closure from an approved sibling Nest, member for
 /// member and byte for byte. Every NARInfo must carry a valid signature by
@@ -578,12 +602,15 @@ pub async fn import_replica_closure(
         bail!("Nest Cache is disabled");
     }
     let _usage_change = crate::cache_usage::Mutation::new(&config.cache.root_dir);
-    let mutation_lock = acquire_cache_mutation_lock(config).await?;
+    let mutation_lock = acquire_cache_shared_lock(config).await?;
     if db::protected_build_job_remediation_exists(pool, job.id).await? {
         bail!("build is quarantined by the protected-material boundary");
     }
     let public_key = ensure_signing_key(config).await?;
-    let signing_key = read_signing_key(&config.cache.private_key_path, &public_key)?;
+    let signing_key = std::sync::Arc::new(read_signing_key(
+        &config.cache.private_key_path,
+        &public_key,
+    )?);
     let (origin_name, _) = parse_cache_public_key(source.public_key)?;
     let (own_name, _) = parse_cache_public_key(&public_key)?;
     if origin_name == own_name {
@@ -597,93 +624,150 @@ pub async fn import_replica_closure(
     prepare_quarantine_root(&cache_dir, &quarantine_dir)?;
     let client = reqwest::Client::builder()
         .no_gzip()
+        .pool_max_idle_per_host(REPLICA_CONCURRENCY * 2)
         .connect_timeout(Duration::from_secs(10))
         .build()
         .context("build replica HTTP client")?;
 
     let copy_started = Instant::now();
     let mut queue = VecDeque::from([source.toplevel_store_path.to_string()]);
-    let mut visited = HashSet::new();
+    let mut queued_or_visited = HashSet::from([source.toplevel_store_path.to_string()]);
     let mut members = Vec::new();
     let mut closure_size_bytes = 0u64;
-    let mut root: Option<ParsedNarInfo> = None;
-    while let Some(store_path) = queue.pop_front() {
-        if !visited.insert(store_path.clone()) {
-            continue;
+    let mut root: Option<(ParsedNarInfo, String, String)> = None;
+    type ReplicaImportItem = (String, ParsedNarInfo, Option<(String, String)>);
+    let mut in_flight: task::JoinSet<Result<ReplicaImportItem>> = task::JoinSet::new();
+    let cache_base_url = source.cache_base_url.to_string();
+    let source_public_key = source.public_key.to_string();
+    let own_name_owned = own_name.to_string();
+    let toplevel_owned = source.toplevel_store_path.to_string();
+    let max_artifact_size_bytes = config.build.max_artifact_size_bytes;
+    let job_id = job.id;
+
+    loop {
+        while in_flight.len() < REPLICA_CONCURRENCY {
+            let Some(store_path) = queue.pop_front() else {
+                break;
+            };
+            let client = client.clone();
+            let cache_base_url = cache_base_url.clone();
+            let source_public_key = source_public_key.clone();
+            let own_name_owned = own_name_owned.clone();
+            let signing_key = std::sync::Arc::clone(&signing_key);
+            let cache_dir = cache_dir.clone();
+            let is_root = store_path == toplevel_owned;
+            in_flight.spawn(async move {
+                validate_store_path(&store_path).context("validate replica member")?;
+                let narinfo_filename = narinfo_filename_for_store_path(&store_path)?;
+                let raw =
+                    fetch_replica_narinfo(&client, &cache_base_url, &narinfo_filename).await?;
+                let mut narinfo = parse_narinfo_strict(&raw)
+                    .with_context(|| format!("parse origin NARInfo {narinfo_filename}"))?;
+                if narinfo.store_path != store_path {
+                    bail!("origin NARInfo StorePath did not match the requested member");
+                }
+                let mut references = BTreeSet::new();
+                for reference in &narinfo.references {
+                    validate_store_path(reference).context("validate origin NARInfo reference")?;
+                    references.insert(reference.clone());
+                }
+                narinfo.references = references.into_iter().collect();
+                verify_narinfo_signature(&narinfo, &source_public_key)
+                    .context("origin NARInfo signature")?;
+                let nar_filename = validate_nar_url(&narinfo.url)?.to_string();
+                let expected_file_hash = parse_strong_sha256(&narinfo.file_hash, "FileHash")?;
+                let file_size = u64::try_from(narinfo.file_size)
+                    .ok()
+                    .filter(|size| *size > 0)
+                    .ok_or_else(|| anyhow!("origin NARInfo FileSize was missing or invalid"))?;
+                let _nar_size = u64::try_from(narinfo.nar_size)
+                    .ok()
+                    .filter(|size| *size > 0)
+                    .ok_or_else(|| anyhow!("origin NARInfo NarSize was missing or invalid"))?;
+                if file_size > max_artifact_size_bytes {
+                    bail!("origin NAR member exceeds max_artifact_size_bytes");
+                }
+                let check_dir = cache_dir.clone();
+                let check_url = narinfo.url.clone();
+                let already_present = task::spawn_blocking(move || {
+                    check_cache_member(
+                        &check_dir,
+                        &check_url,
+                        file_size,
+                        &expected_file_hash,
+                        MemberHashes::global(),
+                    )
+                    .is_ok_and(|member| {
+                        member.size == file_size && member.sha256 == expected_file_hash
+                    })
+                })
+                .await
+                .context("join replica cache member check")?;
+                if !already_present {
+                    crate::disk::ensure_headroom(&cache_dir, file_size, "Nest replica copy")?;
+                    fetch_replica_nar(
+                        &client,
+                        &cache_base_url,
+                        &cache_dir,
+                        &nar_filename,
+                        &narinfo.url,
+                        file_size,
+                        &expected_file_hash,
+                        job_id,
+                    )
+                    .await?;
+                }
+                let signed = append_own_signature(&raw, &narinfo, &signing_key, &own_name_owned)?;
+                // Defer publishing the root NARInfo until after all dependencies
+                // are written and synced with `syncfs`, preserving crash safety.
+                let deferred_root = if is_root {
+                    Some((narinfo_filename, signed))
+                } else {
+                    let dir = cache_dir.clone();
+                    task::spawn_blocking(move || {
+                        write_replica_narinfo(&dir, &narinfo_filename, &signed)
+                    })
+                    .await
+                    .context("join replica narinfo write")??;
+                    None
+                };
+                Ok((store_path, narinfo, deferred_root))
+            });
         }
-        if visited.len() > REPLICA_MAX_MEMBERS || visited.len() as u64 > source.closure_member_count
-        {
-            bail!("replica closure has more members than the origin closure");
-        }
-        validate_store_path(&store_path).context("validate replica member")?;
-        let narinfo_filename = narinfo_filename_for_store_path(&store_path)?;
-        let raw = fetch_replica_narinfo(&client, source.cache_base_url, &narinfo_filename).await?;
-        let mut narinfo = parse_narinfo_strict(&raw)
-            .with_context(|| format!("parse origin NARInfo {narinfo_filename}"))?;
-        if narinfo.store_path != store_path {
-            bail!("origin NARInfo StorePath did not match the requested member");
-        }
-        let mut references = BTreeSet::new();
-        for reference in &narinfo.references {
-            validate_store_path(reference).context("validate origin NARInfo reference")?;
-            references.insert(reference.clone());
-        }
-        narinfo.references = references.into_iter().collect();
-        verify_narinfo_signature(&narinfo, source.public_key)
-            .context("origin NARInfo signature")?;
-        let nar_filename = validate_nar_url(&narinfo.url)?.to_string();
-        let expected_file_hash = parse_strong_sha256(&narinfo.file_hash, "FileHash")?;
-        let file_size = u64::try_from(narinfo.file_size)
-            .ok()
-            .filter(|size| *size > 0)
-            .ok_or_else(|| anyhow!("origin NARInfo FileSize was missing or invalid"))?;
+        let Some(joined) = in_flight.join_next().await else {
+            break;
+        };
+        let (store_path, narinfo, deferred_root) = match joined {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                in_flight.abort_all();
+                return Err(error);
+            }
+            Err(error) => {
+                in_flight.abort_all();
+                return Err(anyhow!("replica import worker failed: {error}"));
+            }
+        };
         let nar_size = u64::try_from(narinfo.nar_size)
             .ok()
             .filter(|size| *size > 0)
             .ok_or_else(|| anyhow!("origin NARInfo NarSize was missing or invalid"))?;
-        if file_size > config.build.max_artifact_size_bytes {
-            bail!("origin NAR member exceeds max_artifact_size_bytes");
-        }
-        let check_dir = cache_dir.clone();
-        let check_url = narinfo.url.clone();
-        let already_present = task::spawn_blocking(move || {
-            check_cache_member(
-                &check_dir,
-                &check_url,
-                file_size,
-                &expected_file_hash,
-                MemberHashes::global(),
-            )
-            .is_ok_and(|member| member.size == file_size && member.sha256 == expected_file_hash)
-        })
-        .await
-        .context("join replica cache member check")?;
-        if !already_present {
-            crate::disk::ensure_headroom(&cache_dir, file_size, "Nest replica copy")?;
-            fetch_replica_nar(
-                &client,
-                source.cache_base_url,
-                &cache_dir,
-                &nar_filename,
-                &narinfo.url,
-                file_size,
-                &expected_file_hash,
-                job.id,
-            )
-            .await?;
-        }
-        let signed = append_own_signature(&raw, &narinfo, &signing_key, own_name)?;
-        write_replica_narinfo(&cache_dir, &narinfo_filename, &signed)?;
         closure_size_bytes = closure_size_bytes
             .checked_add(nar_size)
             .ok_or_else(|| anyhow!("replica closure NarSize total overflowed"))?;
         for reference in &narinfo.references {
-            if !visited.contains(reference) {
+            if queued_or_visited.insert(reference.clone()) {
+                if queued_or_visited.len() > REPLICA_MAX_MEMBERS
+                    || queued_or_visited.len() as u64 > source.closure_member_count
+                {
+                    in_flight.abort_all();
+                    bail!("replica closure has more members than the origin closure");
+                }
                 queue.push_back(reference.clone());
             }
         }
-        if store_path == source.toplevel_store_path {
-            root = Some(narinfo.clone());
+        if let Some((root_filename, root_signed)) = deferred_root {
+            root = Some((narinfo, root_filename, root_signed));
         }
         members.push(store_path);
     }
@@ -700,7 +784,17 @@ pub async fn import_replica_closure(
     if digest != source.closure_store_paths_sha256 {
         bail!("mirrored closure member list does not match the origin closure digest");
     }
-    let root = root.ok_or_else(|| anyhow!("mirrored closure has no toplevel record"))?;
+    let (root, root_filename, root_signed) =
+        root.ok_or_else(|| anyhow!("mirrored closure has no toplevel record"))?;
+    let sync_dir = cache_dir.clone();
+    task::spawn_blocking(move || -> Result<()> {
+        sync_cache_filesystem(&sync_dir)?;
+        write_replica_narinfo(&sync_dir, &root_filename, &root_signed)?;
+        sync_cache_filesystem(&sync_dir)?;
+        Ok(())
+    })
+    .await
+    .context("join replica root publish")??;
 
     let cache_dir_for_verify = cache_dir.clone();
     let quarantine_for_verify = quarantine_dir.clone();
@@ -840,9 +934,11 @@ async fn fetch_replica_nar(
         );
     }
     let final_path = cache_dir.join("nar").join(nar_filename);
-    let partial_path = cache_dir
-        .join("nar")
-        .join(format!(".{nar_filename}.replica-{job_id}.part"));
+    let seq = REPLICA_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial_path = cache_dir.join("nar").join(format!(
+        ".{nar_filename}.replica-{job_id}-{}-{seq}.part",
+        std::process::id()
+    ));
     let mut file = tokio::fs::File::create(&partial_path)
         .await
         .with_context(|| format!("create partial NAR {}", partial_path.display()))?;
@@ -867,7 +963,6 @@ async fn fetch_replica_nar(
             .with_context(|| format!("write partial NAR {}", partial_path.display()))?;
     }
     file.flush().await?;
-    file.sync_all().await?;
     drop(file);
     let actual: [u8; 32] = hasher.finalize().into();
     if written != expected_size || &actual != expected_hash {
@@ -880,6 +975,36 @@ async fn fetch_replica_nar(
     tokio::fs::rename(&partial_path, &final_path)
         .await
         .with_context(|| format!("publish mirrored NAR {}", final_path.display()))?;
+    let record_path = final_path.clone();
+    let _ = task::spawn_blocking(move || {
+        if let Ok(opened) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&record_path)
+        {
+            if let Ok(meta) = opened.metadata() {
+                if meta.is_file() && meta.len() == expected_size {
+                    MemberHashes::global().record_controlled_write(
+                        &meta,
+                        &meta,
+                        actual,
+                        SystemTime::now(),
+                    );
+                }
+            }
+        }
+    })
+    .await;
+    Ok(())
+}
+
+fn sync_cache_filesystem(cache_dir: &Path) -> Result<()> {
+    let dir = fs::File::open(cache_dir)
+        .with_context(|| format!("open cache directory {} for syncfs", cache_dir.display()))?;
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("syncfs cache directory {}", cache_dir.display()));
+    }
     Ok(())
 }
 
@@ -959,7 +1084,11 @@ fn write_replica_narinfo(cache_dir: &Path, narinfo_filename: &str, content: &str
         bail!("NARInfo filename was not a safe cache-root member");
     }
     let path = cache_dir.join(narinfo_filename);
-    let staged = cache_dir.join(format!(".{narinfo_filename}.replica.tmp"));
+    let seq = REPLICA_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staged = cache_dir.join(format!(
+        ".{narinfo_filename}.replica.{}.{seq}.tmp",
+        std::process::id()
+    ));
     fs::write(&staged, content).with_context(|| format!("write {}", staged.display()))?;
     fs::set_permissions(&staged, fs::Permissions::from_mode(0o644))
         .with_context(|| format!("set permissions on {}", staged.display()))?;
@@ -976,7 +1105,7 @@ fn write_replica_narinfo(cache_dir: &Path, narinfo_filename: &str, content: &str
 /// earlier xz members stay valid because every narinfo names its own NAR URL.
 fn export_destination(cache_dir: &Path, private_key_path: &Path) -> String {
     format!(
-        "file://{}?secret-key={}&compression={}",
+        "file://{}?secret-key={}&compression={}&parallel-compression=true",
         cache_dir.display(),
         private_key_path.display(),
         CACHE_EXPORT_NAR_COMPRESSION
@@ -1022,6 +1151,29 @@ fn copy_store_path_to_cache_controlled(
     time_limit: Duration,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    copy_store_paths_to_cache_controlled(
+        nix_binary,
+        destination,
+        cache_root,
+        quarantine_root,
+        private_key_path,
+        &[store_path],
+        time_limit,
+        cancellation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_store_paths_to_cache_controlled(
+    nix_binary: &str,
+    destination: &str,
+    cache_root: &Path,
+    quarantine_root: &Path,
+    private_key_path: &Path,
+    store_paths: &[&str],
+    time_limit: Duration,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
     let _usage_change = crate::cache_usage::Mutation::new(cache_root);
     let started = std::time::Instant::now();
     for attempt in 0..CACHE_EXPORT_COPY_MAX_ATTEMPTS {
@@ -1030,11 +1182,10 @@ fn copy_store_path_to_cache_controlled(
             .checked_sub(started.elapsed())
             .ok_or_else(|| anyhow!("cache export timed out"))?;
         let mut command = crate::nix_command::std_command(nix_binary);
-        command
-            .arg("copy")
-            .arg("--to")
-            .arg(destination)
-            .arg(store_path);
+        command.arg("copy").arg("--to").arg(destination);
+        for store_path in store_paths {
+            command.arg(store_path);
+        }
         let output = crate::subprocess::blocking_output(&mut command, remaining, cancellation)
             .with_context(|| format!("run {nix_binary} copy to local binary cache"))?;
         if output.status.success() {
@@ -1177,8 +1328,28 @@ fn build_or_quarantine_closure_manifest(
     trusted_public_key: &str,
     recorded_manifest: Option<&Value>,
 ) -> Result<VerifiedClosureManifest> {
+    build_or_quarantine_closure_manifest_with_options(
+        cache_root,
+        quarantine_root,
+        root_store_path,
+        evaluated_derivation,
+        trusted_public_key,
+        recorded_manifest,
+        false,
+    )
+}
+
+fn build_or_quarantine_closure_manifest_with_options(
+    cache_root: &Path,
+    quarantine_root: &Path,
+    root_store_path: &str,
+    evaluated_derivation: Option<&str>,
+    trusted_public_key: &str,
+    recorded_manifest: Option<&Value>,
+    trust_fresh_writes: bool,
+) -> Result<VerifiedClosureManifest> {
     let mut inspected_narinfos = Vec::new();
-    match build_closure_manifest_with(
+    match build_closure_manifest_with_options(
         cache_root,
         root_store_path,
         evaluated_derivation,
@@ -1186,6 +1357,7 @@ fn build_or_quarantine_closure_manifest(
         &mut inspected_narinfos,
         MemberHashes::global(),
         &ProvenanceRule::new(recorded_manifest),
+        trust_fresh_writes,
     ) {
         Ok(manifest) => Ok(manifest),
         Err(error) => {
@@ -1257,6 +1429,29 @@ fn build_closure_manifest_with(
     inspected_narinfos: &mut Vec<PathBuf>,
     member_hashes: &MemberHashes,
     provenance: &ProvenanceRule,
+) -> Result<VerifiedClosureManifest> {
+    build_closure_manifest_with_options(
+        cache_root,
+        root_store_path,
+        evaluated_derivation,
+        trusted_public_key,
+        inspected_narinfos,
+        member_hashes,
+        provenance,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_closure_manifest_with_options(
+    cache_root: &Path,
+    root_store_path: &str,
+    evaluated_derivation: Option<&str>,
+    trusted_public_key: &str,
+    inspected_narinfos: &mut Vec<PathBuf>,
+    member_hashes: &MemberHashes,
+    provenance: &ProvenanceRule,
+    trust_fresh_writes: bool,
 ) -> Result<VerifiedClosureManifest> {
     validate_store_path(root_store_path).context("validate closure root store path")?;
     let evaluated_derivation = evaluated_derivation
@@ -1344,6 +1539,7 @@ fn build_closure_manifest_with(
             file_size,
             &expected_file_hash,
             member_hashes,
+            trust_fresh_writes,
         )?;
         let (nar_path, actual_file_size, actual_file_hash) =
             (member.path, member.size, member.sha256);
@@ -1510,6 +1706,14 @@ pub(crate) fn open_cached_nar(cache_root: &Path, nar_url: &str) -> Result<fs::Fi
     Ok(file)
 }
 
+/// Whether `MemberHashes` already confirmed `expected` for this open regular
+/// file's exact identity and modification/change timestamps.
+pub(crate) fn confirmed_member_hash(metadata: &fs::Metadata, expected: &[u8; 32]) -> bool {
+    MemberHashes::global()
+        .confirmed(metadata, expected)
+        .is_some()
+}
+
 /// A SHA-256 hash in any of Nix's notations (SRI, `sha256:` hex or base32).
 pub(crate) fn sha256_digest(value: &str) -> Result<[u8; 32]> {
     parse_strong_sha256(value, "hash")
@@ -1542,6 +1746,7 @@ fn check_cache_member(
         expected_size,
         expected_sha256,
         member_hashes,
+        false,
     )
 }
 
@@ -1552,6 +1757,7 @@ fn check_cache_member_in_dir(
     expected_size: u64,
     expected_sha256: &[u8; 32],
     member_hashes: &MemberHashes,
+    trust_fresh_writes: bool,
 ) -> Result<CheckedMember> {
     let filename = validate_nar_url(relative)?;
     let path = cache_root.join("nar").join(filename);
@@ -1597,8 +1803,12 @@ fn check_cache_member_in_dir(
     if after.len() != bytes_read {
         bail!("generated NAR changed while it was being verified");
     }
-    let sha256 = hasher.finalize().into();
-    member_hashes.remember(&metadata, &after, sha256, started);
+    let sha256: [u8; 32] = hasher.finalize().into();
+    if trust_fresh_writes && bytes_read == expected_size && &sha256 == expected_sha256 {
+        member_hashes.record_controlled_write(&metadata, &after, sha256, started);
+    } else {
+        member_hashes.remember(&metadata, &after, sha256, started);
+    }
     Ok(CheckedMember {
         path,
         size: bytes_read,
@@ -3380,6 +3590,26 @@ mod tests {
             .unwrap()
             .expect("non-blocking cache lease should become available after publication");
         drop(immediate);
+
+        // Two additive shared locks succeed concurrently while excluding an exclusive GC lock.
+        let shared_a = acquire_cache_shared_lock_blocking(&cache_root).unwrap();
+        let shared_b = acquire_cache_shared_lock_blocking(&cache_root).unwrap();
+        assert!(
+            try_acquire_cache_mutation_lock_blocking(&cache_root)
+                .unwrap()
+                .is_none()
+        );
+        drop(shared_a);
+        assert!(
+            try_acquire_cache_mutation_lock_blocking(&cache_root)
+                .unwrap()
+                .is_none()
+        );
+        drop(shared_b);
+        let exclusive = try_acquire_cache_mutation_lock_blocking(&cache_root)
+            .unwrap()
+            .expect("exclusive lock succeeds after all shared locks drop");
+        drop(exclusive);
         fs::remove_dir_all(root).ok();
     }
 

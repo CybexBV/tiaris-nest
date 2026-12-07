@@ -722,6 +722,7 @@ async fn upload_pass(data_dir: &Path, uploader: &Uploader, now: DateTime<Utc>) -
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_gzip()
+        .pool_max_idle_per_host(UPLOAD_CONCURRENCY * 2)
         .connect_timeout(CONNECT_TIMEOUT)
         .https_only(!uploader.allow_loopback_http)
         .build()
@@ -764,6 +765,9 @@ enum ItemOutcome {
     Retry(String),
     Quota,
 }
+
+const UPLOAD_CONCURRENCY: usize = 6;
+const STATE_FLUSH_BATCH: usize = 16;
 
 struct Session<'a> {
     data_dir: &'a Path,
@@ -835,15 +839,29 @@ impl Session<'_> {
                 ItemOutcome::Retry(reason) => return Ok(GrantOutcome::Retry(reason)),
             }
         }
-        for (index, path) in grant.paths.iter().enumerate() {
-            let index = u32::try_from(index)?;
-            if held.state.uploaded.contains(&index) || held.state.failed.contains_key(&index) {
-                continue;
-            }
+        let mut pending: std::collections::VecDeque<(u32, GrantPath)> = grant
+            .paths
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| {
+                let index = u32::try_from(index).ok()?;
+                if held.state.uploaded.contains(&index) || held.state.failed.contains_key(&index) {
+                    None
+                } else {
+                    Some((index, path.clone()))
+                }
+            })
+            .collect();
+
+        // Upload the first pending item alone as a canary to catch auth,
+        // quota, or transport errors before opening concurrent transfers.
+        if let Some((index, path)) = pending.pop_front() {
             if !self.still_granted(id, grant.expires) {
                 return Ok(GrantOutcome::Gone);
             }
-            let outcome = self.upload_path(id, path).await;
+            let outcome = self
+                .upload_path(id, &path, self.uploader.bytes_per_second)
+                .await;
             let recorded = match outcome {
                 ItemOutcome::Uploaded(bytes) => {
                     self.update(id, |state| {
@@ -866,6 +884,121 @@ impl Session<'_> {
             };
             if !recorded {
                 return Ok(GrantOutcome::Gone);
+            }
+        }
+
+        if !pending.is_empty() {
+            let concurrency = UPLOAD_CONCURRENCY.min(pending.len()).max(1);
+            let per_worker_rate = if self.uploader.bytes_per_second == 0 {
+                0
+            } else {
+                (self.uploader.bytes_per_second / concurrency as u64).max(1)
+            };
+            let mut in_flight = tokio::task::JoinSet::new();
+            let mut batch_uploaded: Vec<(u32, u64)> = Vec::new();
+            let mut batch_failed: Vec<(u32, String)> = Vec::new();
+            let mut stop_outcome: Option<GrantOutcome> = None;
+
+            loop {
+                while stop_outcome.is_none() && in_flight.len() < concurrency {
+                    let Some((index, path)) = pending.pop_front() else {
+                        break;
+                    };
+                    if !self.still_granted(id, grant.expires) {
+                        stop_outcome = Some(GrantOutcome::Gone);
+                        break;
+                    }
+                    let client = self.client.clone();
+                    let token = self.credentials.token.clone();
+                    let base = self.destination.base.clone();
+                    let cache_root = self.uploader.cache_root.clone();
+                    let grant_id = id.to_string();
+                    in_flight.spawn(async move {
+                        let outcome = upload_path_standalone(
+                            &client,
+                            &token,
+                            &base,
+                            &cache_root,
+                            &grant_id,
+                            &path,
+                            per_worker_rate,
+                        )
+                        .await;
+                        (index, outcome)
+                    });
+                }
+
+                if stop_outcome.is_some() {
+                    in_flight.abort_all();
+                    break;
+                }
+
+                let Some(joined) = in_flight.join_next().await else {
+                    break;
+                };
+                let (index, outcome) = match joined {
+                    Ok(item) => item,
+                    Err(error) => {
+                        in_flight.abort_all();
+                        return Err(anyhow!("software cache upload worker failed: {error}"));
+                    }
+                };
+                match outcome {
+                    ItemOutcome::Uploaded(bytes) => batch_uploaded.push((index, bytes)),
+                    ItemOutcome::Refused(reason) => {
+                        warn!(grant_id = %id, item = index, %reason, "software cache upload refused");
+                        batch_failed.push((index, reason));
+                    }
+                    ItemOutcome::Quota => {
+                        stop_outcome = Some(GrantOutcome::Failed("quota_exceeded".into()));
+                    }
+                    ItemOutcome::Retry(reason) => {
+                        stop_outcome = Some(GrantOutcome::Retry(reason));
+                    }
+                }
+                if batch_uploaded.len() + batch_failed.len() >= STATE_FLUSH_BATCH {
+                    let uploaded = std::mem::take(&mut batch_uploaded);
+                    let failed = std::mem::take(&mut batch_failed);
+                    if !self
+                        .update(id, |state| {
+                            for (idx, bytes) in uploaded {
+                                state.uploaded.insert(idx);
+                                state.bytes_uploaded = state
+                                    .bytes_uploaded
+                                    .saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX));
+                            }
+                            for (idx, reason) in failed {
+                                state.failed.insert(idx, reason);
+                            }
+                        })
+                        .await?
+                    {
+                        in_flight.abort_all();
+                        return Ok(GrantOutcome::Gone);
+                    }
+                }
+            }
+
+            if !batch_uploaded.is_empty() || !batch_failed.is_empty() {
+                let recorded = self
+                    .update(id, |state| {
+                        for (idx, bytes) in batch_uploaded {
+                            state.uploaded.insert(idx);
+                            state.bytes_uploaded = state
+                                .bytes_uploaded
+                                .saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX));
+                        }
+                        for (idx, reason) in batch_failed {
+                            state.failed.insert(idx, reason);
+                        }
+                    })
+                    .await?;
+                if !recorded {
+                    return Ok(GrantOutcome::Gone);
+                }
+            }
+            if let Some(outcome) = stop_outcome {
+                return Ok(outcome);
             }
         }
         let failure = held_grant(&uploads_dir(self.data_dir), id)
@@ -924,92 +1057,124 @@ impl Session<'_> {
     }
 
     /// NAR, then narinfo, of one granted store path from the Nest cache.
-    async fn upload_path(&self, id: &str, path: &GrantPath) -> ItemOutcome {
-        let Some(hash) = store_hash(&path.store_path) else {
-            return ItemOutcome::Refused("invalid_store_path".into());
-        };
-        let narinfo =
-            match crate::cache::read_cached_narinfo(&self.uploader.cache_root, &path.store_path) {
-                Ok(narinfo) => narinfo,
-                Err(_) => return ItemOutcome::Refused("not_in_cache".into()),
-            };
-        if !narinfo_matches(&narinfo, path) {
-            return ItemOutcome::Refused("narinfo_mismatch".into());
-        }
-        let narinfo_url = format!("{}/{hash}.narinfo", self.destination.base);
-        // Already in the tree (an earlier grant, or a retry after the narinfo
-        // was stored): nothing to send.
-        if self
-            .client
-            .get(&narinfo_url)
-            .basic_auth("nest", Some(&self.credentials.token))
-            .timeout(REQUEST_SLACK)
-            .send()
-            .await
-            .is_ok_and(|response| response.status() == StatusCode::OK)
-        {
-            return ItemOutcome::Uploaded(0);
-        }
-        let nar = match crate::cache::open_cached_nar(&self.uploader.cache_root, &path.nar_url) {
-            Ok(nar) => nar,
-            Err(_) => return ItemOutcome::Refused("not_in_cache".into()),
-        };
-        // A corrupted NAR is never sent: its size and FileHash are checked
-        // first, and the same handle is uploaded.
-        let nar = match checked_file(nar, path.file_size, narinfo.file_hash).await {
-            Ok(Some(nar)) => nar,
-            Ok(None) => return ItemOutcome::Refused("nar_mismatch".into()),
-            Err(_) => return ItemOutcome::Refused("not_in_cache".into()),
-        };
-        let nar_url = format!("{}/{}", self.destination.base, path.nar_url);
-        match self.put_file(id, &nar_url, nar, path.file_size).await {
-            ItemOutcome::Uploaded(_) => {}
-            other => return other,
-        }
-        let response = self
-            .client
-            .put(&narinfo_url)
-            .basic_auth("nest", Some(&self.credentials.token))
-            .header(GRANT_HEADER, id)
-            .header(header::CONTENT_TYPE, "text/x-nix-narinfo")
-            .timeout(REQUEST_SLACK)
-            .body(narinfo.text.clone())
-            .send()
-            .await;
-        match response {
-            Ok(response) => classify(
-                response.status(),
-                path.file_size + narinfo.text.len() as u64,
-            ),
-            Err(error) => ItemOutcome::Retry(transport_error(&error)),
-        }
+    async fn upload_path(&self, id: &str, path: &GrantPath, bytes_per_second: u64) -> ItemOutcome {
+        upload_path_standalone(
+            self.client,
+            &self.credentials.token,
+            &self.destination.base,
+            &self.uploader.cache_root,
+            id,
+            path,
+            bytes_per_second,
+        )
+        .await
     }
+}
 
-    /// PUT exactly `size` bytes of `file` at the upload rate.
-    async fn put_file(&self, id: &str, url: &str, file: fs::File, size: u64) -> ItemOutcome {
-        let reader = Throttled::new(
-            tokio::fs::File::from_std(file).take(size),
-            self.uploader.bytes_per_second,
-        );
-        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::with_capacity(
-            reader,
-            64 * 1024,
-        ));
-        let response = self
-            .client
-            .put(url)
-            .basic_auth("nest", Some(&self.credentials.token))
-            .header(GRANT_HEADER, id)
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(header::CONTENT_LENGTH, size)
-            .timeout(REQUEST_SLACK + Duration::from_secs(size / MIN_ASSUMED_BYTES_PER_SECOND))
-            .body(body)
-            .send()
-            .await;
-        match response {
-            Ok(response) => classify(response.status(), size),
-            Err(error) => ItemOutcome::Retry(transport_error(&error)),
-        }
+async fn upload_path_standalone(
+    client: &reqwest::Client,
+    token: &str,
+    base: &str,
+    cache_root: &Path,
+    id: &str,
+    path: &GrantPath,
+    bytes_per_second: u64,
+) -> ItemOutcome {
+    let Some(hash) = store_hash(&path.store_path) else {
+        return ItemOutcome::Refused("invalid_store_path".into());
+    };
+    let narinfo = match crate::cache::read_cached_narinfo(cache_root, &path.store_path) {
+        Ok(narinfo) => narinfo,
+        Err(_) => return ItemOutcome::Refused("not_in_cache".into()),
+    };
+    if !narinfo_matches(&narinfo, path) {
+        return ItemOutcome::Refused("narinfo_mismatch".into());
+    }
+    let narinfo_url = format!("{base}/{hash}.narinfo");
+    // Already in the tree (an earlier grant, or a retry after the narinfo
+    // was stored): nothing to send.
+    if client
+        .get(&narinfo_url)
+        .basic_auth("nest", Some(token))
+        .timeout(REQUEST_SLACK)
+        .send()
+        .await
+        .is_ok_and(|response| response.status() == StatusCode::OK)
+    {
+        return ItemOutcome::Uploaded(0);
+    }
+    let nar = match crate::cache::open_cached_nar(cache_root, &path.nar_url) {
+        Ok(nar) => nar,
+        Err(_) => return ItemOutcome::Refused("not_in_cache".into()),
+    };
+    // A corrupted NAR is never sent: its size and FileHash are checked
+    // first, and the same handle is uploaded.
+    let nar = match checked_file(nar, path.file_size, narinfo.file_hash).await {
+        Ok(Some(nar)) => nar,
+        Ok(None) => return ItemOutcome::Refused("nar_mismatch".into()),
+        Err(_) => return ItemOutcome::Refused("not_in_cache".into()),
+    };
+    let nar_url = format!("{base}/{}", path.nar_url);
+    match put_file_standalone(
+        client,
+        token,
+        id,
+        &nar_url,
+        nar,
+        path.file_size,
+        bytes_per_second,
+    )
+    .await
+    {
+        ItemOutcome::Uploaded(_) => {}
+        other => return other,
+    }
+    let response = client
+        .put(&narinfo_url)
+        .basic_auth("nest", Some(token))
+        .header(GRANT_HEADER, id)
+        .header(header::CONTENT_TYPE, "text/x-nix-narinfo")
+        .timeout(REQUEST_SLACK)
+        .body(narinfo.text.clone())
+        .send()
+        .await;
+    match response {
+        Ok(response) => classify(
+            response.status(),
+            path.file_size + narinfo.text.len() as u64,
+        ),
+        Err(error) => ItemOutcome::Retry(transport_error(&error)),
+    }
+}
+
+/// PUT exactly `size` bytes of `file` at the upload rate.
+async fn put_file_standalone(
+    client: &reqwest::Client,
+    token: &str,
+    id: &str,
+    url: &str,
+    file: fs::File,
+    size: u64,
+    bytes_per_second: u64,
+) -> ItemOutcome {
+    let reader = Throttled::new(tokio::fs::File::from_std(file).take(size), bytes_per_second);
+    let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::with_capacity(
+        reader,
+        64 * 1024,
+    ));
+    let response = client
+        .put(url)
+        .basic_auth("nest", Some(token))
+        .header(GRANT_HEADER, id)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, size)
+        .timeout(REQUEST_SLACK + Duration::from_secs(size / MIN_ASSUMED_BYTES_PER_SECOND))
+        .body(body)
+        .send()
+        .await;
+    match response {
+        Ok(response) => classify(response.status(), size),
+        Err(error) => ItemOutcome::Retry(transport_error(&error)),
     }
 }
 
@@ -1022,6 +1187,9 @@ async fn checked_file(file: fs::File, size: u64, expected: [u8; 32]) -> Result<O
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() != size {
             return Ok(None);
+        }
+        if crate::cache::confirmed_member_hash(&metadata, &expected) {
+            return Ok(Some(file));
         }
         let mut hasher = Sha256::new();
         let copied = io::copy(&mut (&mut file).take(size), &mut hasher)?;

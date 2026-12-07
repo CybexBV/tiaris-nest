@@ -136,12 +136,33 @@ fn attribute(drv: &Value, name: &str) -> Option<Value> {
         })
 }
 
+/// A reusable empty private store for running multiple `--dry-run` checks
+/// without recreating the store directory and SQLite database for each
+/// reference Blueprint. Nothing is built, so the store stays empty of
+/// realized outputs across calls.
+pub(crate) struct DryRunStore(PrivateStore);
+
+impl DryRunStore {
+    pub(crate) async fn create(work_dir: &Path) -> Result<Self> {
+        Ok(Self(PrivateStore::create(work_dir).await?))
+    }
+
+    pub(crate) async fn dry_run(&self, config: &AppConfig, installable: &str) -> Result<LocalWork> {
+        dry_run_in_store(config, installable, &self.0.root).await
+    }
+
+    pub(crate) async fn remove(self) -> Result<()> {
+        self.0.remove().await
+    }
+}
+
 /// Dry-run `installable` in a fresh private store below the build work
 /// directory. Nothing is built; the store is removed again, also when the
 /// run fails or is cancelled.
+#[allow(dead_code)]
 pub(crate) async fn dry_run(config: &AppConfig, installable: &str) -> Result<LocalWork> {
-    let store = PrivateStore::create(&config.build.work_dir).await?;
-    let result = dry_run_in_store(config, installable, &store.root).await;
+    let store = DryRunStore::create(&config.build.work_dir).await?;
+    let result = store.dry_run(config, installable).await;
     let cleanup = store.remove().await;
     let work = result?;
     cleanup?;

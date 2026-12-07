@@ -6,13 +6,17 @@
 //! events as a human-readable log equivalent to `--print-build-logs` output.
 //! Unknown or malformed lines pass through verbatim so no output is ever lost.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_TRACKED_ACTIVITIES: usize = 4096;
 const MAX_ACTIVITY_NAME_BYTES: usize = 512;
+const MAX_SLOWEST_BUILDS: usize = 10;
 
 const NIX_JSON_PREFIX: &str = "@nix ";
 
@@ -52,6 +56,24 @@ struct NixJsonEvent {
 struct Activity {
     activity_type: u64,
     build_name: String,
+    started_at: Instant,
+}
+
+/// Breakdown of where `nix build` spent time during realisation (local builds
+/// vs cache substitutions, plus the slowest local derivations).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BuildBreakdown {
+    pub local_builds_count: u64,
+    pub local_builds_cpu_ms: u64,
+    pub substitutions_count: u64,
+    pub substitutions_ms: u64,
+    pub slowest_builds: Vec<SlowBuild>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SlowBuild {
+    pub name: String,
+    pub duration_ms: u64,
 }
 
 /// Aggregate progress derived from the event stream so far.
@@ -115,6 +137,9 @@ pub struct InternalJsonParser {
     reported_fetches_done: u64,
     reported_fetches_expected: u64,
     realisation_started_at: Option<Instant>,
+    local_builds_cpu: Duration,
+    substitutions_duration: Duration,
+    slowest_builds: Vec<SlowBuild>,
 }
 
 impl InternalJsonParser {
@@ -146,6 +171,19 @@ impl InternalJsonParser {
     /// derivation.
     pub fn realisation_started_at(&self) -> Option<Instant> {
         self.realisation_started_at
+    }
+
+    /// Summary of local builds vs cache substitutions observed in this build.
+    pub fn breakdown(&self) -> BuildBreakdown {
+        BuildBreakdown {
+            local_builds_count: self.reported_builds_done.max(self.observed_builds_done),
+            local_builds_cpu_ms: u64::try_from(self.local_builds_cpu.as_millis())
+                .unwrap_or(u64::MAX),
+            substitutions_count: self.reported_fetches_done.max(self.observed_fetches_done),
+            substitutions_ms: u64::try_from(self.substitutions_duration.as_millis())
+                .unwrap_or(u64::MAX),
+            slowest_builds: self.slowest_builds.clone(),
+        }
     }
 
     /// Consume one line of stderr. Returns the human-readable rendering of the
@@ -219,6 +257,7 @@ impl InternalJsonParser {
             Activity {
                 activity_type: event.activity_type,
                 build_name,
+                started_at: Instant::now(),
             },
         );
         let text = event.text.trim_end();
@@ -227,18 +266,36 @@ impl InternalJsonParser {
 
     fn handle_stop(&mut self, event: NixJsonEvent) -> Option<String> {
         if let Some(activity) = self.activities.remove(&event.id) {
+            let elapsed = activity.started_at.elapsed();
             match activity.activity_type {
                 ACT_BUILD => {
-                    self.observed_builds_done = self.observed_builds_done.saturating_add(1)
+                    self.observed_builds_done = self.observed_builds_done.saturating_add(1);
+                    self.local_builds_cpu = self.local_builds_cpu.saturating_add(elapsed);
+                    if !activity.build_name.is_empty() {
+                        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                        self.record_slow_build(activity.build_name, duration_ms);
+                    }
                 }
                 ACT_COPY_PATH => {
-                    self.observed_fetches_done = self.observed_fetches_done.saturating_add(1)
+                    self.observed_fetches_done = self.observed_fetches_done.saturating_add(1);
+                    self.substitutions_duration =
+                        self.substitutions_duration.saturating_add(elapsed);
                 }
                 _ => {}
             }
         }
         self.build_start_order.retain(|id| *id != event.id);
         None
+    }
+
+    fn record_slow_build(&mut self, name: String, duration_ms: u64) {
+        self.slowest_builds.push(SlowBuild { name, duration_ms });
+        self.slowest_builds.sort_by(|a, b| {
+            b.duration_ms
+                .cmp(&a.duration_ms)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        self.slowest_builds.truncate(MAX_SLOWEST_BUILDS);
     }
 
     fn handle_result(&mut self, event: NixJsonEvent) -> Option<String> {
@@ -517,5 +574,28 @@ mod tests {
             "nixos-system-host-24.11"
         );
         assert_eq!(derivation_display_name("weird"), "weird");
+    }
+
+    #[test]
+    fn breakdown_records_local_builds_substitutions_and_caps_slowest_list() {
+        let mut parser = InternalJsonParser::new();
+        for id in 1..=15u64 {
+            start_build(
+                &mut parser,
+                id,
+                &format!("/nix/store/{}-pkg-{id}.drv", "a".repeat(32)),
+            );
+            parser.feed_line(&format!(r#"@nix {{"action":"stop","id":{id}}}"#));
+        }
+        for id in 100..104u64 {
+            parser.feed_line(&format!(
+                r#"@nix {{"action":"start","id":{id},"level":3,"parent":0,"text":"copying path","type":100,"fields":[]}}"#
+            ));
+            parser.feed_line(&format!(r#"@nix {{"action":"stop","id":{id}}}"#));
+        }
+        let breakdown = parser.breakdown();
+        assert_eq!(breakdown.local_builds_count, 15);
+        assert_eq!(breakdown.substitutions_count, 4);
+        assert_eq!(breakdown.slowest_builds.len(), MAX_SLOWEST_BUILDS);
     }
 }

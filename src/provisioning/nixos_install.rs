@@ -262,18 +262,17 @@ fn verify_staged_members(
 /// NAR hash, size and references), then a copy that requires the release
 /// key and hashes every NAR against its record. The installed store then
 /// holds every member signed, as from the archive.
-async fn copy_iso_members(iso: &closure::Present, trust: &str, cache_dir: &Path) -> Result<()> {
+async fn copy_iso_members(iso: &closure::Present, trust: &str, cache_url: &str) -> Result<()> {
     if iso.is_empty() {
         return Ok(());
     }
-    let cache = format!("file://{}", cache_dir.display());
     let mut arguments = vec![
         "--extra-experimental-features",
         "nix-command",
         "store",
         "copy-sigs",
         "--substituter",
-        &cache,
+        cache_url,
     ];
     arguments.extend(iso.keys().map(String::as_str));
     storage::run_checked("nix", &arguments).await?;
@@ -384,6 +383,7 @@ pub(super) async fn create_remaining(prepared: &PreparedStorage) -> Result<()> {
         .disk_path
         .to_str()
         .ok_or_else(|| anyhow!("disk path"))?;
+    let mut sgdisk_args: Vec<String> = Vec::new();
     for (index, kind, label) in [
         (2u8, "ef00", "TIARIS_EFI"),
         (3, "8200", "TIARIS_SWAP"),
@@ -395,18 +395,16 @@ pub(super) async fn create_remaining(prepared: &PreparedStorage) -> Result<()> {
         match storage::inspect_partition(disk, index).await? {
             Some(p) => p.validate(start, end, kind, label)?,
             None => {
-                storage::run_checked(
-                    "sgdisk",
-                    &[
-                        &format!("--new={index}:{start}:{end}"),
-                        &format!("--typecode={index}:{kind}"),
-                        &format!("--change-name={index}:{label}"),
-                        disk,
-                    ],
-                )
-                .await?
+                sgdisk_args.push(format!("--new={index}:{start}:{end}"));
+                sgdisk_args.push(format!("--typecode={index}:{kind}"));
+                sgdisk_args.push(format!("--change-name={index}:{label}"));
             }
         }
+    }
+    if !sgdisk_args.is_empty() {
+        sgdisk_args.push(disk.to_string());
+        let arg_refs: Vec<&str> = sgdisk_args.iter().map(String::as_str).collect();
+        storage::run_checked("sgdisk", &arg_refs).await?;
     }
     storage::settle_partitions(disk).await?;
     Ok(())
@@ -448,7 +446,7 @@ async fn format_filesystems(
     for (program, args, partition) in [
         (
             "mkfs.ext4",
-            vec!["-F", "-m", "1", "-L", "TIARIS_ROOT"],
+            vec!["-F", "-m", "1", "-E", "nodiscard", "-L", "TIARIS_ROOT"],
             root,
         ),
         ("mkfs.vfat", vec!["-F", "32", "-n", "TIARIS_EFI"], esp),
@@ -535,7 +533,7 @@ pub(super) async fn install(
         "tiaris-nest-appliance-1:{}",
         super::protocol::standard_base64(key.as_bytes())
     );
-    let cache = match staged {
+    let cache_dir = match staged {
         StagedClosure::Archive(staged) => {
             nixos::ensure_space(
                 target,
@@ -555,52 +553,65 @@ pub(super) async fn install(
                 fs::remove_dir_all(&cache)?;
             }
             staged.extract(&release, &key, &cache)?;
-            cache
+            let cache_url = format!("file://{}", cache.display());
+            storage::run_checked(
+                "nix",
+                &[
+                    "--extra-experimental-features",
+                    "nix-command",
+                    "--option",
+                    "substituters",
+                    "",
+                    "--option",
+                    "trusted-public-keys",
+                    &trust,
+                    "copy",
+                    "--from",
+                    &cache_url,
+                    "--to",
+                    &format!("local?root={TARGET}"),
+                    &release.system_toplevel,
+                ],
+            )
+            .await?;
+            Some(cache)
         }
         StagedClosure::Members { staged, iso } => {
-            nixos::ensure_space(
-                target,
-                staged
-                    .manifest
-                    .total_nar_bytes
-                    .checked_add(staged.cache_bytes)
-                    .ok_or_else(|| anyhow!("install space overflow"))?,
-            )?;
-            let cache = target.join(format!("var/cache/tiaris-nest/.install-{}", state.plan.id));
-            if cache.exists() {
-                let old = fs::symlink_metadata(&cache)?;
-                ensure!(
-                    old.is_dir() && old.uid() == 0,
-                    "unsafe interrupted installation cache"
-                );
-                fs::remove_dir_all(&cache)?;
+            nixos::ensure_space(target, staged.manifest.total_nar_bytes)?;
+            let loopback = staged.serve_loopback().await?;
+            // Copy ISO members cleanly before importing missing members from
+            // the RAM-backed loopback cache (never overlapped with `nix copy`).
+            let import_result = async {
+                copy_iso_members(iso, &trust, &loopback.url).await?;
+                storage::run_checked(
+                    "nix",
+                    &[
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "--option",
+                        "substituters",
+                        "",
+                        "--option",
+                        "trusted-public-keys",
+                        &trust,
+                        "copy",
+                        "--from",
+                        &loopback.url,
+                        "--to",
+                        &format!("local?root={TARGET}"),
+                        &release.system_toplevel,
+                    ],
+                )
+                .await
             }
-            staged.extract(&release, &key, iso, &cache)?;
+            .await;
+            let finish_result = loopback.finish(staged).await;
+            import_result?;
+            finish_result?;
             let _ = fs::remove_file(STAGED_MEMBERS);
-            copy_iso_members(iso, &trust, &cache).await?;
-            cache
+            None
         }
     };
-    storage::run_checked(
-        "nix",
-        &[
-            "--extra-experimental-features",
-            "nix-command",
-            "--option",
-            "substituters",
-            "",
-            "--option",
-            "trusted-public-keys",
-            &trust,
-            "copy",
-            "--from",
-            &format!("file://{}", cache.display()),
-            "--to",
-            &format!("local?root={TARGET}"),
-            &release.system_toplevel,
-        ],
-    )
-    .await?;
     if state.next_event_sequence == 6 {
         super::report_install_stage(
             &prepared.state_mount,
@@ -678,7 +689,9 @@ pub(super) async fn install(
     }
     state.installation_complete = true;
     storage::save_durable_state(&prepared.state_mount, &state)?;
-    fs::remove_dir_all(&cache)?;
+    if let Some(cache) = cache_dir {
+        fs::remove_dir_all(&cache)?;
+    }
     File::open(&prepared.state_mount)?.sync_all()?;
     File::open(target)?.sync_all()?;
     status.rebooting();

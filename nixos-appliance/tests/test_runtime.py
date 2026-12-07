@@ -598,6 +598,95 @@ class PermissionLayout(unittest.TestCase):
         with patch.object(network.subprocess, 'run', return_value=unselected):
             self.assertFalse(network.profile_selected('eth0', target))
 
+    def test_netplan_activate_boot_rendered_stamp_skips_reconfigure_but_live_edit_forces_it(self):
+        import grp
+        plan = {
+            'network': {
+                'version': 2,
+                'renderer': 'networkd',
+                'ethernets': {
+                    'tiaris-nest': {
+                        'match': {'macaddress': '52:54:00:12:01:01'},
+                        'set-name': 'eth0',
+                        'dhcp4': True,
+                        'dhcp6': False,
+                    }
+                },
+            }
+        }
+        active = self.root / 'active.yaml'
+        active.write_text(json.dumps(plan))
+        active.chmod(0o600)
+        runtime = self.root / 'run'
+        target = runtime / 'systemd/network/10-tiaris-nest.network'
+        applied = runtime / 'systemd/network/.10-tiaris-nest.applied-sha256'
+        boot_rendered = runtime / 'systemd/network/.10-tiaris-nest.boot-rendered-sha256'
+        real_fstat = os.fstat
+        fake_group = type('Group', (), {'gr_gid': self.gid})()
+
+        def root_fstat(fd):
+            st = real_fstat(fd)
+            return type('Meta', (), {
+                'st_mode': st.st_mode,
+                'st_uid': 0,
+                'st_gid': self.gid,
+                'st_nlink': st.st_nlink,
+            })()
+
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ['systemctl', 'is-active']:
+                return subprocess.CompletedProcess(cmd, 3, stdout='', stderr='')
+            if cmd[:2] == ['networkctl', '--no-pager']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f'  Network File: {target}\n', stderr='')
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+        with patch.object(network, 'ACTIVE', active), \
+             patch.object(network, 'TARGET', target), \
+             patch.object(network, 'APPLIED_STAMP', applied), \
+             patch.object(network, 'BOOT_RENDERED_STAMP', boot_rendered), \
+             patch.object(network, 'prepare_runtime_directory'), \
+             patch.object(network.os, 'fstat', side_effect=root_fstat), \
+             patch.object(network.os, 'fchown'), \
+             patch.object(grp, 'getgrnam', return_value=fake_group), \
+             patch.object(network.subprocess, 'run', side_effect=fake_run):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # 1. Boot-time render while systemd-networkd is inactive writes boot-rendered stamp.
+            with patch.dict(os.environ, {'TIARIS_NETWORK_RENDER_ONLY': '1'}, clear=False):
+                network.main()
+            self.assertTrue(boot_rendered.exists())
+            self.assertFalse(applied.exists())
+            # 2. Guard activation promotes boot-rendered stamp without networkctl reload/reconfigure.
+            calls.clear()
+            with patch.dict(os.environ, {'TIARIS_NETWORK_RENDER_ONLY': '0'}, clear=False):
+                network.main()
+            self.assertTrue(applied.exists())
+            self.assertFalse(boot_rendered.exists())
+            self.assertFalse(any(c[:2] == ['networkctl', 'reconfigure'] for c in calls), calls)
+
+            # 3. Live render-only edit while networkd IS active clears stamps so next activate reconfigures.
+            def active_run(cmd, **kwargs):
+                calls.append(cmd)
+                if cmd[:2] == ['systemctl', 'is-active']:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+                if cmd[:2] == ['networkctl', '--no-pager']:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f'  Network File: {target}\n', stderr='')
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+            calls.clear()
+            with patch.object(network.subprocess, 'run', side_effect=active_run):
+                with patch.dict(os.environ, {'TIARIS_NETWORK_RENDER_ONLY': '1'}, clear=False):
+                    network.main()
+                self.assertFalse(boot_rendered.exists())
+                self.assertFalse(applied.exists())
+                with patch.dict(os.environ, {'TIARIS_NETWORK_RENDER_ONLY': '0'}, clear=False):
+                    network.main()
+            self.assertIn(['networkctl', 'reload'], calls)
+            self.assertIn(['networkctl', 'reconfigure', 'eth0'], calls)
+            self.assertTrue(applied.exists())
+
     def test_public_runtime_and_source_directories_repair_only_owned_ordinary_paths(self):
         runtime = self.root / 'run'
         source = self.root / 'source'

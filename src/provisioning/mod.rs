@@ -686,6 +686,34 @@ impl PreDestructiveFailure {
     }
 }
 
+const FAST_STAGE_NETWORK_RECHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn interface_state_unchanged(
+    plan: &SignedInstallPlan,
+    before: &NestProvisioningInventory,
+    after: &NestProvisioningInventory,
+) -> bool {
+    let before_iface = before
+        .ethernet_interfaces
+        .iter()
+        .find(|iface| iface.id == plan.network.interface_id);
+    let after_iface = after
+        .ethernet_interfaces
+        .iter()
+        .find(|iface| iface.id == plan.network.interface_id);
+    match (before_iface, after_iface) {
+        (Some(a), Some(b)) => {
+            a.name == b.name
+                && a.mac == b.mac
+                && a.link_up
+                && b.link_up
+                && a.addresses == b.addresses
+                && a.gateway == b.gateway
+        }
+        _ => false,
+    }
+}
+
 async fn prepare_approved_plan(
     plan: &SignedInstallPlan,
     release_public_key_path: &Path,
@@ -697,14 +725,16 @@ async fn prepare_approved_plan(
     PreDestructiveFailure,
 > {
     status.step(InstallStep::StageRelease);
-    let fresh_inventory = inventory::collect_inventory().await.map_err(|error| {
-        PreDestructiveFailure::new(
-            "hardware_revalidation_failed",
-            "Nest could not confirm the approved server hardware before disk preparation.",
-            error,
-        )
-    })?;
-    inventory::revalidate_plan_hardware(plan, &fresh_inventory).map_err(|error| {
+    let initial_inventory = inventory::collect_inventory_for_recheck()
+        .await
+        .map_err(|error| {
+            PreDestructiveFailure::new(
+                "hardware_revalidation_failed",
+                "Nest could not confirm the approved server hardware before disk preparation.",
+                error,
+            )
+        })?;
+    inventory::revalidate_plan_hardware(plan, &initial_inventory).map_err(|error| {
         PreDestructiveFailure::new(
             "hardware_revalidation_failed",
             "Nest could not confirm the approved server hardware before disk preparation.",
@@ -718,7 +748,7 @@ async fn prepare_approved_plan(
             error,
         )
     })?;
-    inventory::preflight_network(plan, &fresh_inventory, manage_origin)
+    inventory::preflight_network(plan, &initial_inventory, manage_origin)
         .await
         .map_err(|error| {
             PreDestructiveFailure::new(
@@ -727,6 +757,7 @@ async fn prepare_approved_plan(
                 error,
             )
         })?;
+    let stage_started = std::time::Instant::now();
     let prefetched = prefetch.hand_over(plan, status).await;
     let staged = nixos_install::stage_closure(plan, release_public_key_path, status, prefetched)
         .await
@@ -737,14 +768,17 @@ async fn prepare_approved_plan(
                 error,
             )
         })?;
+    let stage_elapsed = stage_started.elapsed();
     status.step(InstallStep::RecheckHardware);
-    let fresh_inventory = inventory::collect_inventory().await.map_err(|error| {
-        PreDestructiveFailure::new(
-            "hardware_revalidation_failed",
-            "Nest could not confirm the approved server hardware before disk preparation.",
-            error,
-        )
-    })?;
+    let fresh_inventory = inventory::collect_inventory_for_recheck()
+        .await
+        .map_err(|error| {
+            PreDestructiveFailure::new(
+                "hardware_revalidation_failed",
+                "Nest could not confirm the approved server hardware before disk preparation.",
+                error,
+            )
+        })?;
     inventory::revalidate_plan_hardware(plan, &fresh_inventory).map_err(|error| {
         PreDestructiveFailure::new(
             "hardware_revalidation_failed",
@@ -752,15 +786,19 @@ async fn prepare_approved_plan(
             error,
         )
     })?;
-    inventory::preflight_network(plan, &fresh_inventory, manage_origin)
-        .await
-        .map_err(|error| {
-            PreDestructiveFailure::new(
-                "network_preflight_failed",
-                "Nest could not verify the approved wired network before disk preparation.",
-                error,
-            )
-        })?;
+    if stage_elapsed >= FAST_STAGE_NETWORK_RECHECK_WINDOW
+        || !interface_state_unchanged(plan, &initial_inventory, &fresh_inventory)
+    {
+        inventory::preflight_network(plan, &fresh_inventory, manage_origin)
+            .await
+            .map_err(|error| {
+                PreDestructiveFailure::new(
+                    "network_preflight_failed",
+                    "Nest could not verify the approved wired network before disk preparation.",
+                    error,
+                )
+            })?;
+    }
     Ok((fresh_inventory, staged))
 }
 
@@ -907,7 +945,7 @@ async fn resume_prepare(
         nixos_install::stage_closure(&signed_plan, &options.release_public_key_path, status, None)
             .await?;
     status.step(InstallStep::RecheckHardware);
-    let inventory = inventory::collect_inventory().await?;
+    let inventory = inventory::collect_inventory_for_recheck().await?;
     inventory::revalidate_durable_plan_hardware(&signed_plan, &inventory)?;
     inventory::preflight_network(&signed_plan, &inventory, &verified.envelope.manage_origin)
         .await?;

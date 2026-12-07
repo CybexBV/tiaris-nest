@@ -883,3 +883,46 @@ async fn at_most_the_grant_limit_is_held() {
     .unwrap();
     assert_eq!(report(&fixture.data_dir).unwrap().len(), MAX_GRANTS);
 }
+
+#[tokio::test]
+async fn uploads_many_granted_paths_concurrently() {
+    let fixture = fixture("parallel-many");
+    let server = Arc::new(Mutex::new(Server::default()));
+    let url = serve(server.clone()).await;
+    let chars = ['0', '1', '2', '3', '4', '6', '7', '8', '9', 'a'];
+    let extra: Vec<CachedPath> = chars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| cached_path(&fixture.uploader.cache_root, *c, &format!("pkg-{i}"), &[]))
+        .collect();
+    let refs: Vec<&CachedPath> = extra.iter().collect();
+    let payload = json!({
+        "schema": GRANT_SCHEMA,
+        "issuer": "dev",
+        "scope": SCOPE,
+        "subject": "nest-1",
+        "issued_at": Utc::now().timestamp(),
+        "expires": 4_102_444_800i64,
+        "manifest_id": "22222222-3333-4444-8555-666666666666",
+        "paths": grant_paths(&refs),
+        "files": [],
+    });
+    let granted = sign_grant(&payload);
+    apply_with(
+        &fixture.data_dir,
+        Some(&upload_config(&url, TOKEN, &[granted])),
+        true,
+    )
+    .await
+    .unwrap();
+    upload_pass(&fixture.data_dir, &fixture.uploader, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(grant_state(&fixture).await.0, "uploaded");
+    assert_eq!(held_state(&fixture).uploaded.len(), extra.len());
+    let stored = server.lock().unwrap().stored.clone();
+    assert_eq!(stored.len(), extra.len() * 2);
+    for path in &extra {
+        assert!(stored.contains_key(&path.nar_url));
+    }
+}

@@ -20,8 +20,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, Read, Seek, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
+    sync::Arc,
 };
 
 /// The parser's bound on the expanded tar stream. It is not a size estimate:
@@ -640,13 +641,16 @@ pub fn read_metadata(
 }
 
 /// A staged member stream that passed [`verify_staged_stream`], still open so
-/// setup can verify in RAM before approval and extract straight onto the target
-/// disk after formatting (1x tmpfs instead of 2x).
+/// setup can verify in RAM before approval and serve straight from RAM over
+/// loopback HTTP (or extract onto disk) after formatting.
 #[derive(Debug)]
 pub struct VerifiedStagedMembers {
     file: File,
     state: FileState,
     limit: u64,
+    /// Verified tar entries (`nix-cache-info`, `*.narinfo`, `nar/*.nar.zst`)
+    /// mapped to `(byte_offset, byte_len)` inside `file`.
+    entries: BTreeMap<String, (u64, u64)>,
     pub manifest: ClosureManifest,
     /// The bytes its binary cache takes once extracted onto the target disk.
     pub cache_bytes: u64,
@@ -654,7 +658,81 @@ pub struct VerifiedStagedMembers {
     pub missing_nar_bytes: u64,
 }
 
+/// Ephemeral `127.0.0.1` HTTP binary cache backed directly by an open,
+/// verified [`VerifiedStagedMembers`] file in RAM tmpfs, avoiding writing
+/// compressed NARs to the target disk only for `nix copy` to read them back.
+pub struct LoopbackCache {
+    pub url: String,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LoopbackCache {
+    /// Shut down the loopback server and confirm the backing file did not
+    /// change while Nix read from it.
+    pub async fn finish(mut self, staged: &VerifiedStagedMembers) -> Result<()> {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+        ensure!(
+            FileState::of(&staged.file)? == staged.state,
+            "staged member stream changed during loopback import"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for LoopbackCache {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 impl VerifiedStagedMembers {
+    /// Serve the verified `nix-cache-info`, `.narinfo`, and `nar/*.nar.zst`
+    /// entries directly from this open file over an ephemeral `127.0.0.1`
+    /// HTTP binary cache.
+    pub async fn serve_loopback(&self) -> Result<LoopbackCache> {
+        ensure!(
+            FileState::of(&self.file)? == self.state,
+            "staged member stream changed before loopback import"
+        );
+        let file = Arc::new(
+            self.file
+                .try_clone()
+                .context("clone verified staged members handle")?,
+        );
+        let entries = Arc::new(self.entries.clone());
+        let state = (file, entries);
+        let app = axum::Router::new()
+            .route("/nix-cache-info", axum::routing::get(serve_cache_info))
+            .route("/:name", axum::routing::get(serve_root_entry))
+            .route("/nar/:name", axum::routing::get(serve_nar_entry))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("bind ephemeral loopback cache listener")?;
+        let addr = listener.local_addr()?;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+        Ok(LoopbackCache {
+            url: format!("http://{addr}"),
+            shutdown: Some(shutdown_tx),
+            handle: Some(handle),
+        })
+    }
+
     /// Extract the already-verified staged member stream onto `output`.
     pub fn extract(
         &mut self,
@@ -728,10 +806,103 @@ pub fn verify_staged_stream(
         file,
         state,
         limit,
+        entries: read.entries,
         manifest: read.manifest,
         cache_bytes: read.cache_bytes,
         missing_nar_bytes,
     })
+}
+
+type LoopbackState = (Arc<File>, Arc<BTreeMap<String, (u64, u64)>>);
+
+async fn serve_cache_info(
+    axum::extract::State(state): axum::extract::State<LoopbackState>,
+) -> axum::response::Response {
+    serve_tar_entry(state, "nix-cache-info", "text/x-nix-cache-info").await
+}
+
+async fn serve_root_entry(
+    axum::extract::State(state): axum::extract::State<LoopbackState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if !name.ends_with(".narinfo") || name.contains('/') {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    serve_tar_entry(state, &name, "text/x-nix-narinfo").await
+}
+
+async fn serve_nar_entry(
+    axum::extract::State(state): axum::extract::State<LoopbackState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if name.contains('/') {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    let key = format!("nar/{name}");
+    serve_tar_entry(state, &key, "application/x-nix-nar").await
+}
+
+async fn serve_tar_entry(
+    (file, entries): LoopbackState,
+    key: &str,
+    content_type: &'static str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let Some(&(offset, len)) = entries.get(key) else {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    };
+    const INLINE_LIMIT: u64 = 256 * 1024;
+    if len <= INLINE_LIMIT {
+        let mut buf = vec![0u8; len as usize];
+        let read_result = tokio::task::spawn_blocking(move || {
+            file.read_exact_at(&mut buf, offset)?;
+            Ok::<Vec<u8>, io::Error>(buf)
+        })
+        .await;
+        return match read_result {
+            Ok(Ok(bytes)) => (
+                axum::http::StatusCode::OK,
+                [
+                    (axum::http::header::CONTENT_TYPE, content_type.to_string()),
+                    (axum::http::header::CONTENT_LENGTH, len.to_string()),
+                ],
+                bytes,
+            )
+                .into_response(),
+            _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
+    let (mut writer, reader) = tokio::io::duplex(256 * 1024);
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        use tokio::io::AsyncWriteExt as _;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut remaining = len;
+        let mut pos = offset;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            if file.read_exact_at(&mut buf[..want], pos).is_err() {
+                break;
+            }
+            if handle.block_on(writer.write_all(&buf[..want])).is_err() {
+                break;
+            }
+            pos += want as u64;
+            remaining -= want as u64;
+        }
+    });
+    let stream = tokio_util::io::ReaderStream::new(reader);
+    (
+        axum::http::StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, content_type.to_string()),
+            (axum::http::header::CONTENT_LENGTH, len.to_string()),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
 }
 
 /// A staged update's cache, verified and extracted by [`verify_staged`].
@@ -790,6 +961,7 @@ struct TarRead {
     manifest: ClosureManifest,
     cache_bytes: u64,
     infos: BTreeMap<String, NarInfo>,
+    entries: BTreeMap<String, (u64, u64)>,
 }
 
 /// One pass over a closure's tar stream. Optional extraction targets only a
@@ -810,6 +982,7 @@ fn read_tar<R: Read>(
     let mut manifest: Option<ClosureManifest> = None;
     let mut paths = BTreeMap::new();
     let mut infos = BTreeMap::new();
+    let mut entries = BTreeMap::new();
     let mut members = BTreeSet::new();
     let mut payloads = BTreeSet::new();
     let mut saw_cache = false;
@@ -866,6 +1039,7 @@ fn read_tar<R: Read>(
             }
             continue;
         }
+        let data_offset = tar.bytes;
         let mut entry = (&mut *tar).take(length);
         if name == "manifest.json" {
             ensure!(
@@ -908,6 +1082,7 @@ fn read_tar<R: Read>(
             if let Some(root) = output {
                 write_new(&root.join(&name), &bytes)?;
             }
+            entries.insert(name, (data_offset, length));
             saw_cache = true;
         } else if let Some(path) = paths.get(&name) {
             ensure!(
@@ -925,6 +1100,7 @@ fn read_tar<R: Read>(
             if let Some(root) = output {
                 write_new(&root.join(&name), &bytes)?;
             }
+            entries.insert(name, (data_offset, length));
         } else {
             ensure!(
                 infos.len() == paths.len() && saw_cache,
@@ -985,6 +1161,7 @@ fn read_tar<R: Read>(
                 }
                 (Payloads::None, _) => unreachable!("metadata carries no payload"),
             }
+            entries.insert(name.clone(), (data_offset, length));
             payloads.insert(name);
         }
         ensure!(entry.limit() == 0, "short archive member");
@@ -1013,6 +1190,7 @@ fn read_tar<R: Read>(
         manifest: manifest.ok_or_else(|| anyhow!("missing closure manifest"))?,
         cache_bytes,
         infos,
+        entries,
     })
 }
 

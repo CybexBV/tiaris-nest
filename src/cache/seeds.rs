@@ -214,6 +214,22 @@ pub async fn publish(config: &AppConfig) -> Result<Publication> {
         return Ok(publication);
     }
     let closure_sizes = closure_sizes(&config.build.nix_binary, &missing).await;
+    if missing.len() > 1 {
+        let total_closure_bytes: u64 = missing
+            .iter()
+            .filter_map(|seed| closure_sizes.get(seed).copied())
+            .fold(0u64, u64::saturating_add);
+        if export_batch(config, &missing, &public_key, total_closure_bytes)
+            .await
+            .is_ok()
+        {
+            for seed in &missing {
+                publication.published += 1;
+                info!(store_path = %seed, "published workstation cache seed to the Nest cache");
+            }
+            return Ok(publication);
+        }
+    }
     for seed in missing {
         let closure_size_bytes = closure_sizes.get(&seed).copied().unwrap_or(0);
         match export(config, &seed, &public_key, closure_size_bytes).await {
@@ -310,7 +326,7 @@ async fn unpublished(
     seeds: Vec<String>,
     public_key: &str,
 ) -> Result<Vec<String>> {
-    let _mutation_lock = super::acquire_cache_mutation_lock(config).await?;
+    let _mutation_lock = super::acquire_cache_shared_lock(config).await?;
     let cache_root = config.cache.root_dir.clone();
     let public_key = public_key.to_string();
     task::spawn_blocking(move || {
@@ -326,6 +342,59 @@ async fn unpublished(
     .context("join workstation cache seed check task")
 }
 
+/// Copy multiple seeds' closures in one `nix copy` invocation (deduplicating
+/// shared dependencies) and verify each seed's closure manifest.
+async fn export_batch(
+    config: &AppConfig,
+    store_paths: &[String],
+    public_key: &str,
+    closure_size_bytes: u64,
+) -> Result<()> {
+    let _mutation_lock = super::acquire_cache_shared_lock(config).await?;
+    crate::disk::ensure_headroom(
+        &config.cache.root_dir,
+        closure_size_bytes,
+        "Nest cache seed batch export",
+    )?;
+    let cache_dir = config.cache.root_dir.clone();
+    let quarantine_dir = config.paths.data_dir.join("cache-quarantine");
+    let private_key_path = config.cache.private_key_path.clone();
+    let nix_binary = config.build.nix_binary.clone();
+    let export_timeout = Duration::from_secs(config.build.timeout_seconds);
+    let store_paths = store_paths.to_vec();
+    let public_key = public_key.to_string();
+    task::spawn_blocking(move || {
+        fs::create_dir_all(&cache_dir)
+            .with_context(|| format!("create cache directory {}", cache_dir.display()))?;
+        super::prepare_quarantine_root(&cache_dir, &quarantine_dir)?;
+        let refs: Vec<&str> = store_paths.iter().map(String::as_str).collect();
+        super::copy_store_paths_to_cache_controlled(
+            &nix_binary,
+            &super::export_destination(&cache_dir, &private_key_path),
+            &cache_dir,
+            &quarantine_dir,
+            &private_key_path,
+            &refs,
+            export_timeout,
+            &Default::default(),
+        )?;
+        for store_path in &store_paths {
+            super::build_or_quarantine_closure_manifest_with_options(
+                &cache_dir,
+                &quarantine_dir,
+                store_path,
+                None,
+                &public_key,
+                None,
+                true,
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .context("join workstation cache seed batch export task")?
+}
+
 /// Copy one seed's closure into the cache and verify it like a build export.
 /// A closure that fails verification is quarantined and retried later.
 async fn export(
@@ -334,7 +403,7 @@ async fn export(
     public_key: &str,
     closure_size_bytes: u64,
 ) -> Result<()> {
-    let _mutation_lock = super::acquire_cache_mutation_lock(config).await?;
+    let _mutation_lock = super::acquire_cache_shared_lock(config).await?;
     crate::disk::ensure_headroom(
         &config.cache.root_dir,
         closure_size_bytes,
@@ -362,13 +431,14 @@ async fn export(
             &Default::default(),
         )?;
         // Only checked: a seed records no artifact, so nothing to keep.
-        super::build_or_quarantine_closure_manifest(
+        super::build_or_quarantine_closure_manifest_with_options(
             &cache_dir,
             &quarantine_dir,
             &store_path,
             None,
             &public_key,
             None,
+            true,
         )?;
         Ok(())
     })
