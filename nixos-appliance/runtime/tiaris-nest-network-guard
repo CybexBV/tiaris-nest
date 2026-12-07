@@ -78,19 +78,19 @@ fallback_marker_current() {
     "$marker" >/dev/null 2>&1
 }
 
-if management_reachable 30; then
-  # The approved profile reaches Tiaris again: DHCP recovery is over.
+dhcp4="$(jq -r '.network.ethernets["tiaris-nest"].dhcp4 | if type == "boolean" then tostring else error("invalid approved DHCP mode") end' "$approved")"
+if [[ "$dhcp4" != false ]]; then
+  # DHCP has no fallback profile to switch to: clear any stale fallback marker
+  # and let the Nest start immediately without blocking up to 30 s offline.
   rm -f "$control_dir/network-fallback-active"
   sync -f "$control_dir"
   exit 0
 fi
 
-dhcp4="$(jq -r '.network.ethernets["tiaris-nest"].dhcp4 | if type == "boolean" then tostring else error("invalid approved DHCP mode") end' "$approved")"
-if [[ "$dhcp4" != false ]]; then
-  # DHCP has no other profile to try. The approved profile stays.
+if management_reachable 30; then
+  # The approved profile reaches Tiaris again: DHCP recovery is over.
   rm -f "$control_dir/network-fallback-active"
   sync -f "$control_dir"
-  echo "Tiaris does not answer; the Nest starts on its approved network" >&2
   exit 0
 fi
 

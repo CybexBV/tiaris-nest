@@ -14,6 +14,7 @@ import time
 ACTIVE = Path('/etc/netplan/90-tiaris-nest.yaml')
 TARGET = Path('/run/systemd/network/10-tiaris-nest.network')
 APPLIED_STAMP = Path('/run/systemd/network/.10-tiaris-nest.applied-sha256')
+BOOT_RENDERED_STAMP = Path('/run/systemd/network/.10-tiaris-nest.boot-rendered-sha256')
 
 
 def prepare_runtime_directory(root, uid=0, gid=0):
@@ -101,6 +102,23 @@ def applied_stamp_matches(stamp, body):
         return False
 
 
+def networkd_is_active():
+    """Return True unless systemd confirms systemd-networkd is not active yet.
+
+    Fail-safe: if systemctl cannot be queried, assume networkd may already be
+    running so we do not trust a render-only write without a real reload.
+    """
+    try:
+        status = subprocess.run(
+            ['systemctl', 'is-active', '--quiet', 'systemd-networkd.service'],
+            capture_output=True, text=True, timeout=5,
+            env={**os.environ, 'SYSTEMD_COLORS': '0', 'SYSTEMD_URLIFY': '0', 'LC_ALL': 'C'},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return status.returncode == 0
+
+
 def write_applied_stamp(stamp, body):
     digest = (hashlib.sha256(body).hexdigest() + '\n').encode('ascii')
     fd, temporary = tempfile.mkstemp(dir=stamp.parent, prefix='.tiaris-network-stamp-')
@@ -133,9 +151,14 @@ def main():
     force_reload = os.environ.get('TIARIS_NETWORK_FORCE_RELOAD') == '1'
     if (not render_only and not force_reload
             and target_matches(TARGET, body, network_gid)
-            and applied_stamp_matches(APPLIED_STAMP, body)
             and profile_selected(name, TARGET)):
-        return
+        if applied_stamp_matches(APPLIED_STAMP, body):
+            BOOT_RENDERED_STAMP.unlink(missing_ok=True)
+            return
+        if applied_stamp_matches(BOOT_RENDERED_STAMP, body):
+            write_applied_stamp(APPLIED_STAMP, body)
+            BOOT_RENDERED_STAMP.unlink(missing_ok=True)
+            return
     fd, temporary = tempfile.mkstemp(dir=TARGET.parent, prefix='.tiaris-network-')
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -146,7 +169,10 @@ def main():
             os.fsync(stream.fileno())
         os.replace(temporary, TARGET)
         APPLIED_STAMP.unlink(missing_ok=True)
+        BOOT_RENDERED_STAMP.unlink(missing_ok=True)
         if render_only:
+            if not networkd_is_active():
+                write_applied_stamp(BOOT_RENDERED_STAMP, body)
             return
         subprocess.run(['networkctl', 'reload'], check=True)
         subprocess.run(['networkctl', 'reconfigure', name], check=True)

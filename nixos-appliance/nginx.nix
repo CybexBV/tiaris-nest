@@ -31,7 +31,10 @@ in {
   eventsConfig = "worker_connections 4096;";
   upstreams.tiaris_nest = {
     servers."127.0.0.1:8080" = { };
-    extraConfig = "keepalive 64;";
+    extraConfig = ''
+      keepalive 256;
+      keepalive_requests 10000;
+    '';
   };
   virtualHosts."_" = {
     default = true;
@@ -41,6 +44,7 @@ in {
     # download nginx sends for it until that connection closes
     # (src/activity.rs).
     extraConfig = ''
+      keepalive_requests 10000;
       proxy_http_version 1.1;
       proxy_set_header Connection "";
       proxy_set_header X-Forwarded-For $remote_addr;
@@ -61,8 +65,21 @@ in {
     ''; };
     locations."/assets/" = { alias = "/var/cache/tiaris-nest/www/assets/"; extraConfig = "autoindex off;"; };
     # cache.root_dir and paths.boot_assets_dir of an installed Nest
-    # (src/provisioning/storage.rs).
-    locations."~ \"^/_tiaris/cache/(?<cache_file>${base32}{32}\\.narinfo|nix-cache-info|nar/${base32}{52}\\.nar(?:\\.(?:xz|bz2|zst|gz|lzip|lz4|br))?)$\"" = {
+    # (src/provisioning/storage.rs). Content-addressed NAR files are immutable
+    # and can safely reuse nginx's stat/FD cache (never caching 404s); mutable
+    # .narinfo and nix-cache-info stay uncached so quarantine/replacement is
+    # visible immediately.
+    locations."~ \"^/_tiaris/cache/(?<cache_file>nar/${base32}{52}\\.nar(?:\\.(?:xz|bz2|zst|gz|lzip|lz4|br))?)$\"" = {
+      alias = "/var/cache/tiaris-nest/www/cache/$cache_file";
+      extraConfig = handedFile + ''
+        access_log off;
+        open_file_cache max=4096 inactive=60s;
+        open_file_cache_valid 30s;
+        open_file_cache_min_uses 2;
+        open_file_cache_errors off;
+      '';
+    };
+    locations."~ \"^/_tiaris/cache/(?<cache_file>${base32}{32}\\.narinfo|nix-cache-info)$\"" = {
       alias = "/var/cache/tiaris-nest/www/cache/$cache_file";
       extraConfig = handedFile + ''
         access_log off;
