@@ -893,7 +893,7 @@ async fn uploads_many_granted_paths_concurrently() {
     let extra: Vec<CachedPath> = chars
         .iter()
         .enumerate()
-        .map(|(i, c)| cached_path(&fixture.cache_root, *c, &format!("pkg-{i}"), &[]))
+        .map(|(i, c)| cached_path(&fixture.uploader.cache_root, *c, &format!("pkg-{i}"), &[]))
         .collect();
     let refs: Vec<&CachedPath> = extra.iter().collect();
     let payload = json!({

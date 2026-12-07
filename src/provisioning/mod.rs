@@ -686,19 +686,22 @@ impl PreDestructiveFailure {
     }
 }
 
-const FAST_STAGE_NETWORK_RECHECK_WINDOW: Duration = Duration::from_secs(15);
+const FAST_STAGE_NETWORK_RECHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn interface_state_unchanged(
     plan: &SignedInstallPlan,
     before: &NestProvisioningInventory,
     after: &NestProvisioningInventory,
 ) -> bool {
-    let find = |inv: &NestProvisioningInventory| {
-        inv.ethernet_interfaces
-            .iter()
-            .find(|iface| iface.id == plan.network.interface_id)
-    };
-    match (find(before), find(after)) {
+    let before_iface = before
+        .ethernet_interfaces
+        .iter()
+        .find(|iface| iface.id == plan.network.interface_id);
+    let after_iface = after
+        .ethernet_interfaces
+        .iter()
+        .find(|iface| iface.id == plan.network.interface_id);
+    match (before_iface, after_iface) {
         (Some(a), Some(b)) => {
             a.name == b.name
                 && a.mac == b.mac

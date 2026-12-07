@@ -664,7 +664,7 @@ pub struct VerifiedStagedMembers {
 pub struct LoopbackCache {
     pub url: String,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-    handle: tokio::task::JoinHandle<()>,
+    handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl LoopbackCache {
@@ -674,7 +674,9 @@ impl LoopbackCache {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        let _ = self.handle.await;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
         ensure!(
             FileState::of(&staged.file)? == staged.state,
             "staged member stream changed during loopback import"
@@ -727,7 +729,7 @@ impl VerifiedStagedMembers {
         Ok(LoopbackCache {
             url: format!("http://{addr}"),
             shutdown: Some(shutdown_tx),
-            handle,
+            handle: Some(handle),
         })
     }
 
