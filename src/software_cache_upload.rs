@@ -1253,7 +1253,8 @@ impl SharedBandwidthLimiter {
             let budget = (guard.1.floor() as usize).min(max_bytes).max(1);
             Ok(budget)
         } else {
-            let need = (1.0 - guard.1) / self.rate as f64;
+            let target = (self.rate as f64 * 0.02).clamp(1.0, max_bytes.max(1) as f64);
+            let need = (target - guard.1) / self.rate as f64;
             Err(Duration::from_secs_f64(need.max(0.001)))
         }
     }

@@ -706,7 +706,10 @@ async fn quota_expiry_and_missing_tokens_stop_uploads() {
 #[tokio::test]
 async fn uploads_are_limited_to_the_upload_rate() {
     let data = vec![7u8; 25_000];
-    let mut reader = Throttled::new(&data[..], 10_000);
+    let mut reader = Throttled::new(
+        &data[..],
+        Some(Arc::new(SharedBandwidthLimiter::new(10_000))),
+    );
     let started = Instant::now();
     let mut out = Vec::new();
     reader.read_to_end(&mut out).await.unwrap();

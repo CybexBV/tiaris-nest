@@ -463,6 +463,7 @@ mod tests {
         let work = LocalWork {
             would_build,
             derivations,
+            substituter_degraded: false,
         };
         assert_eq!(
             work.possible_compiles(),
