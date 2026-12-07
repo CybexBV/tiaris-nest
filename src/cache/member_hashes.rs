@@ -163,6 +163,41 @@ impl MemberHashes {
         );
     }
 
+    /// Remember the hash of a file written and closed by a controlled writer
+    /// (such as a verified replica write or a just-finished `nix copy` export)
+    /// without waiting for [`SETTLE`] to elapse, while still requiring the
+    /// before/after metadata to match identically.
+    pub(crate) fn record_controlled_write(
+        &self,
+        before: &fs::Metadata,
+        after: &fs::Metadata,
+        sha256: [u8; 32],
+        verified_at: SystemTime,
+    ) {
+        let (identity, version) = FileVersion::of(before);
+        let unchanged = FileVersion::of(after) == (identity, version);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if !unchanged {
+            entries.remove(&identity);
+            return;
+        }
+        if entries.len() >= MAX_ENTRIES && !entries.contains_key(&identity) {
+            let max_age = self.max_age;
+            entries.retain(|_, entry| entry.current(max_age));
+            if entries.len() >= MAX_ENTRIES {
+                entries.clear();
+            }
+        }
+        entries.insert(
+            identity,
+            Entry {
+                version,
+                sha256,
+                hashed_at: verified_at,
+            },
+        );
+    }
+
     /// Remember that the file of `metadata` was hashed to `sha256` at
     /// `hashed_at`.
     #[cfg(test)]
@@ -227,6 +262,9 @@ mod tests {
         let hashes = MemberHashes::new(MAX_AGE, SETTLE);
         hashes.remember(&metadata, &metadata, hash, changed + SETTLE / 2);
         assert!(hashes.confirmed(&metadata, &hash).is_none());
+        // Controlled writers bypass the racy-clean settle delay when metadata matches.
+        hashes.record_controlled_write(&metadata, &metadata, hash, changed + SETTLE / 2);
+        assert!(hashes.confirmed(&metadata, &hash).is_some());
         fs::remove_dir_all(dir).ok();
     }
 }
