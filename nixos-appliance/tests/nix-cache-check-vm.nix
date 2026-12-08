@@ -51,6 +51,8 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, ... }: {
         machine.succeed(f"runuser -u tiaris-nest -- sqlite3 {cache}/nix/eval-cache-v6/intact.sqlite 'create table t(x); insert into t values (1);'")
         machine.succeed(f"runuser -u tiaris-nest -- sh -c 'head -c 8192 /dev/urandom > {cache}/nix/eval-cache-v6/damaged.sqlite'")
         machine.succeed(f"runuser -u tiaris-nest -- touch {cache}/nix/fetcher-cache-v4.sqlite-journal")
+        machine.succeed(f"install -d -o tiaris-nest -g tiaris-nest -m 0700 {cache}/nix/tarball-cache-v2")
+        machine.succeed(f"runuser -u tiaris-nest -- touch {cache}/nix/tarball-cache-v2/HEAD")
         machine.succeed("head -c 4096 /dev/zero > /srv/outside.sqlite")
         machine.succeed(f"ln -s /srv/outside.sqlite {cache}/nix/linked.sqlite")
         machine.succeed("mkdir -p /root/.cache/nix && head -c 8192 /dev/urandom > /root/.cache/nix/fetcher-cache-v4.sqlite")
@@ -58,6 +60,7 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, ... }: {
         machine.succeed("systemctl start nix-cache-check.service")
         print(machine.succeed("journalctl -u nix-cache-check.service --no-pager"))
         machine.fail(f"ls {cache}/nix/fetcher-cache-v*.sqlite*")
+        machine.fail(f"test -e {cache}/nix/tarball-cache-v2")
         machine.fail(f"test -e {cache}/nix/eval-cache-v6/damaged.sqlite")
         machine.fail("test -e /root/.cache/nix/fetcher-cache-v4.sqlite")
         machine.succeed(f"test -f {cache}/nix/eval-cache-v6/intact.sqlite")
@@ -66,8 +69,10 @@ import (nixpkgs + "/nixos/tests/make-test-python.nix") ({ pkgs, ... }: {
 
     with subtest("the same Nix call works again, and a healthy cache stays"):
         assert machine.succeed(nix) == "works"
+        machine.succeed(f"install -d -o tiaris-nest -g tiaris-nest -m 0700 {cache}/nix/tarball-cache-v2")
         machine.succeed("systemctl start nix-cache-check.service")
         machine.succeed(f"ls {cache}/nix/fetcher-cache-v*.sqlite")
+        machine.succeed(f"test -d {cache}/nix/tarball-cache-v2")
         assert machine.succeed(nix) == "works"
   '';
 }) { system = "x86_64-linux"; }

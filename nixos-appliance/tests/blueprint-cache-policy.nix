@@ -18,6 +18,7 @@ assert builtins.elem softwareCacheKey installed.trusted-public-keys;
 assert installed.netrc-file == "/var/lib/tiaris-nest/state/agent/software-cache.netrc";
 assert builtins.elem releaseKey installed.trusted-public-keys;
 assert installed.require-sigs;
+assert installed.sync-before-registering;
 assert installed.trusted-users != [] && builtins.all (user: user == "root") installed.trusted-users;
 assert installed.sandbox;
 assert setup.substituters == [];

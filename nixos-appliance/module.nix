@@ -40,15 +40,26 @@ let
     set -u
     dir=$1
     [ -d "$dir" ] && [ ! -L "$dir" ] || exit 0
-    ${pkgs.findutils}/bin/find "$dir" -mindepth 1 -maxdepth 2 -type f -name '*.sqlite' -print0 |
-      while IFS= read -r -d "" db; do
-        result=$(${lib.getBin pkgs.sqlite}/bin/sqlite3 -bail "file:$db?mode=ro" 'pragma quick_check;' 2>&1)
-        status=$?
-        if [ "$status" != 0 ] || [ "$result" != ok ]; then
-          echo "removing the damaged Nix cache database $db: $(printf '%s' "$result" | ${pkgs.coreutils}/bin/head -c 300)"
-          ${pkgs.coreutils}/bin/rm -f -- "$db" "$db-journal" "$db-wal" "$db-shm"
+    fetcher_damaged=0
+    while IFS= read -r -d "" db; do
+      result=$(${lib.getBin pkgs.sqlite}/bin/sqlite3 -bail "file:$db?mode=ro" 'pragma quick_check;' 2>&1)
+      status=$?
+      if [ "$status" != 0 ] || [ "$result" != ok ]; then
+        echo "removing the damaged Nix cache database $db: $(printf '%s' "$result" | ${pkgs.coreutils}/bin/head -c 300)"
+        ${pkgs.coreutils}/bin/rm -f -- "$db" "$db-journal" "$db-wal" "$db-shm"
+        case "$db" in
+          */fetcher-cache-v*.sqlite) fetcher_damaged=1 ;;
+        esac
+      fi
+    done < <(${pkgs.findutils}/bin/find "$dir" -mindepth 1 -maxdepth 2 -type f -name '*.sqlite' -print0)
+    if [ "$fetcher_damaged" = 1 ]; then
+      for tarball_cache in "$dir"/tarball-cache-v*; do
+        if [ -d "$tarball_cache" ] && [ ! -L "$tarball_cache" ]; then
+          echo "removing Nix tarball cache after damaged fetcher database: $tarball_cache"
+          ${pkgs.coreutils}/bin/rm -rf -- "$tarball_cache"
         fi
       done
+    fi
     exit 0
   '';
   # The manifest's store paths carry their string context, so the file itself
@@ -139,6 +150,10 @@ in {
       narinfo-cache-negative-ttl = 60;
       require-sigs = true;
       experimental-features = [ "nix-command" "flakes" ]; # existing Blueprint jobs use governed flakes
+      # Flush store path files to disk before registering them in Nix's SQLite
+      # database so a power cut during a fetch or build cannot leave zero-byte
+      # files inside a store path marked valid (install journey, 8 December 2026).
+      sync-before-registering = true;
       auto-optimise-store = false; # source exposure explicitly preserves nlink=1
     };
     # Root-written (runtime/self_cache_trust.py): one validated
