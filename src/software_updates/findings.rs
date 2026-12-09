@@ -1145,7 +1145,7 @@ async fn closure_for_scan(
     Ok(Some((path, derivations)))
 }
 
-fn valid_store_path(path: &str) -> bool {
+pub(super) fn valid_store_path(path: &str) -> bool {
     path.strip_prefix("/nix/store/").is_some_and(|name| {
         name.len() > 33
             && name.as_bytes()[32] == b'-'
@@ -1238,7 +1238,7 @@ async fn nix_json(scanner: &Scanner, args: &[&str]) -> Result<Value> {
     serde_json::from_slice(&output.stdout).context("parse nix JSON")
 }
 
-fn absolute_store_path(path: &str) -> String {
+pub(super) fn absolute_store_path(path: &str) -> String {
     if path.starts_with('/') {
         path.to_string()
     } else {
@@ -1248,7 +1248,7 @@ fn absolute_store_path(path: &str) -> String {
 
 /// Each closure path with its recorded deriver, from either JSON shape of
 /// `nix path-info --json`.
-fn closure_derivers(value: &Value) -> Result<Vec<(String, Option<String>)>> {
+pub(super) fn closure_derivers(value: &Value) -> Result<Vec<(String, Option<String>)>> {
     let deriver = |info: &Value| {
         info.get("deriver")
             .and_then(Value::as_str)
@@ -1271,6 +1271,17 @@ fn closure_derivers(value: &Value) -> Result<Vec<(String, Option<String>)>> {
     })
 }
 
+pub(super) fn nix_store_binary(nix_binary: &str) -> String {
+    if nix_binary.contains('/') {
+        Path::new(nix_binary)
+            .with_file_name("nix-store")
+            .display()
+            .to_string()
+    } else {
+        "nix-store".to_string()
+    }
+}
+
 /// The valid derivations of `paths` with the outputs each declares
 /// (`nix-store --query --valid-derivers`, then `nix derivation show`).
 async fn valid_derivations(
@@ -1278,12 +1289,7 @@ async fn valid_derivations(
     paths: &[String],
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
     const CHUNK: usize = 1000;
-    let nix_store = Path::new(&scanner.nix).with_file_name("nix-store");
-    let nix_store = if scanner.nix.contains('/') {
-        nix_store.display().to_string()
-    } else {
-        "nix-store".to_string()
-    };
+    let nix_store = nix_store_binary(&scanner.nix);
     let mut derivers = BTreeSet::new();
     for chunk in paths.chunks(CHUNK) {
         let mut command = scanner.command(&nix_store);
@@ -1377,9 +1383,8 @@ async fn run_vulnix_cancellable(
 }
 
 /// Lowest CPU and idle I/O priority, raised OOM score so the kernel reclaims
-/// advisory scans before core services or builds, and a bound on address space.
-/// Runs in the child before exec.
-fn lower_priority(memory_limit_bytes: u64) {
+/// background scans before core services or builds. Runs in the child before exec.
+pub(super) fn lower_background_priority() {
     const IOPRIO_WHO_PROCESS: libc::c_long = 1;
     const IOPRIO_CLASS_IDLE: libc::c_long = 3;
     const IOPRIO_CLASS_SHIFT: libc::c_long = 13;
@@ -1394,6 +1399,16 @@ fn lower_priority(memory_limit_bytes: u64) {
             0 as libc::c_long,
             IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
         );
+    }
+}
+
+/// Lowest CPU and idle I/O priority, raised OOM score so the kernel reclaims
+/// advisory scans before core services or builds, and a bound on address space.
+/// Runs in the child before exec.
+fn lower_priority(memory_limit_bytes: u64) {
+    lower_background_priority();
+    // SAFETY: plain setrlimit syscall on the calling process.
+    unsafe {
         let limit = libc::rlimit {
             rlim_cur: memory_limit_bytes as libc::rlim_t,
             rlim_max: memory_limit_bytes as libc::rlim_t,
