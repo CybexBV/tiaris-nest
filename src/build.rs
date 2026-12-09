@@ -901,7 +901,17 @@ async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
                 Some(metadata),
             )
             .await?;
+            // Notify Manage immediately so computers do not wait on best-effort
+            // SBOM extraction; the job out-link stays alive until `cleanup_job_dirs`.
+            crate::manage::request_sync();
             crate::software_updates::findings::candidate_built();
+            if spec.build_input.is_some() {
+                crate::software_updates::sbom::record_for_built_closure(
+                    &state.config,
+                    &output_info.output_path,
+                )
+                .await;
+            }
         }
         ProcessOutcome::Failed(exit_code) => {
             let oom_killed = oom_kills_after > oom_kills_before;

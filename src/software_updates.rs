@@ -61,6 +61,7 @@ use crate::{
 
 pub(crate) mod findings;
 mod local_work;
+pub(crate) mod sbom;
 
 /// Report limit (Manage design §5).
 pub(crate) const MAX_REPORTED_DETECTED_COMMITS: i64 = 32;
