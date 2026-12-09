@@ -8,8 +8,9 @@
 //! the night comes (`may_prepare`), so school hours are not slowed.
 //!
 //! 1. The commit must be on the channel's branch of NixOS/nixpkgs after the
-//!    release pin (GitHub compare). `nix flake metadata` records its
-//!    `lastModified` and `narHash`; every later fetch is pinned to it.
+//!    release pin (verified via a commit-only git fetch of `github.com/NixOS/nixpkgs.git`).
+//!    `nix flake metadata` records its `lastModified` and `narHash`; every later
+//!    fetch is pinned to it.
 //! 2. The references are configurations of the shipped Tiaris source only,
 //!    never an organization's Blueprint: the Tiaris packages (Manage's
 //!    `tiaris-workstation-cache-seeds.nix`), the reference Blueprints in
@@ -81,8 +82,12 @@ const CHECK_TIME_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// A commit whose evaluation or provenance failed is retried at most daily,
 /// whoever asks; a request only repeats the channel lookup.
 const RETRY_INTERVAL: chrono::Duration = chrono::Duration::hours(24);
-const GITHUB_COMPARE: &str = "https://api.github.com/repos/NixOS/nixpkgs/compare";
-const MAX_GITHUB_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const NIXPKGS_GIT_ORIGIN: &str = "https://github.com/NixOS/nixpkgs.git";
+const PROVENANCE_REPO_PREFIX: &str = "nixpkgs-provenance-";
+const PROVENANCE_SHALLOW_PADDING_SECS: i64 = 30 * 24 * 3600;
+const GIT_PROVENANCE_TIMEOUT: Duration = Duration::from_secs(120);
+const GIT_STDOUT_MAX_BYTES: usize = 256 * 1024;
+const GIT_STDERR_MAX_BYTES: usize = 256 * 1024;
 const SYSTEM_IDENTITY_PATH: &str = "/usr/share/tiaris-nest/system-identity.json";
 const MAX_SYSTEM_IDENTITY_BYTES: u64 = 64 * 1024;
 /// 01:00 local time, and the length of the night window in minutes.
@@ -172,6 +177,10 @@ fn recover_now() -> &'static Notify {
 /// recovery of a refused commit. Each holds a private store and the work of
 /// a whole evaluation.
 static EVALUATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Serializes updates to the local commit-only nixpkgs git cache used for
+/// provenance verification.
+static PROVENANCE_REPO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Nest follows only the channel of its own NixOS release
 /// (`release_pin::channel`); moving to the next release is a Nest release
@@ -859,7 +868,7 @@ async fn recover_commit(
 ) -> Result<bool> {
     let mut pin = None;
     for candidate in release_pin::release_pins() {
-        match provenance(candidate, commit).await? {
+        match provenance(&state.config.paths.data_dir, candidate, commit).await? {
             Ok(()) => {
                 pin = Some(candidate);
                 break;
@@ -1172,7 +1181,7 @@ async fn evaluate_channel_commit(
     if newest.is_some_and(|newest| metadata.last_modified < newest) {
         bail!("channel commit {commit} is older than a commit this Nest already detected");
     }
-    let provenance = verify_provenance(&RELEASE_PIN, commit).await;
+    let provenance = verify_provenance(&state.config.paths.data_dir, &RELEASE_PIN, commit).await;
     evaluate_and_record(state, &RELEASE_PIN, commit, &metadata, provenance).await
 }
 
@@ -1248,62 +1257,200 @@ async fn evaluate_and_record(
 /// ancestor of, or the same as, its tip) and descends from the pin. A
 /// fork-only commit diverges from the branch. Any failure leaves the commit
 /// unverified.
-async fn verify_provenance(pin: &ReleasePin, commit: &str) -> Result<()> {
-    provenance(pin, commit)
+async fn verify_provenance(data_dir: &Path, pin: &ReleasePin, commit: &str) -> Result<()> {
+    provenance(data_dir, pin, commit)
         .await?
         .map_err(|reason| anyhow!(reason))
 }
 
-/// GitHub's verdict on `verify_provenance`: `Ok(Err(why))` when it says the
-/// commit is not on the channel after the pin, `Err` when it could not be
-/// asked.
-async fn provenance(pin: &ReleasePin, commit: &str) -> Result<std::result::Result<(), String>> {
+/// Git verdict on `verify_provenance`: `Ok(Err(why))` when the commit is not
+/// on the channel's branch after the pin, `Err` when GitHub could not be
+/// reached or git failed.
+async fn provenance(
+    data_dir: &Path,
+    pin: &ReleasePin,
+    commit: &str,
+) -> Result<std::result::Result<(), String>> {
+    provenance_with_origin(data_dir, NIXPKGS_GIT_ORIGIN, pin, commit).await
+}
+
+async fn provenance_with_origin(
+    data_dir: &Path,
+    origin: &str,
+    pin: &ReleasePin,
+    commit: &str,
+) -> Result<std::result::Result<(), String>> {
+    if !valid_commit(commit) {
+        return Ok(Err(format!("{commit} is not a 40-character commit")));
+    }
     let channel = pin.channel();
-    let on_branch = github_compare(commit, &channel).await?;
-    if !matches!(on_branch.as_str(), "ahead" | "identical") {
+    let _guard = PROVENANCE_REPO.lock().await;
+    let repo = state_dir(data_dir).join(format!("{PROVENANCE_REPO_PREFIX}{channel}.git"));
+    ensure_bare_provenance_repo(&repo).await?;
+    let branch_ref = format!("refs/heads/{channel}");
+    let refspec = format!("+{branch_ref}:{branch_ref}");
+    let since = pin
+        .last_modified
+        .saturating_sub(PROVENANCE_SHALLOW_PADDING_SECS);
+    let shallow_used = since > 0;
+    if shallow_used {
+        git_fetch_provenance(&repo, origin, &refspec, Some(since), false).await?;
+    } else {
+        git_fetch_provenance(&repo, origin, &refspec, None, false).await?;
+    }
+    // If a shallow cutoff missed the release pin (e.g. a merge commit whose
+    // parent predates the cutoff), unshallow with --filter=tree:0 once so the
+    // shallow boundary never causes a false rejection.
+    let pin_on_branch = git_is_ancestor(&repo, pin.commit, &branch_ref).await?;
+    if !pin_on_branch && repo.join("shallow").exists() {
+        git_fetch_provenance(&repo, origin, &refspec, None, true).await?;
+    }
+    if !git_commit_exists(&repo, commit).await?
+        || !git_is_ancestor(&repo, commit, &branch_ref).await?
+    {
+        return Ok(Err(format!("{commit} is not on NixOS/nixpkgs {channel}")));
+    }
+    if commit == pin.commit {
         return Ok(Err(format!(
-            "{commit} is not on NixOS/nixpkgs {channel} (compare status {on_branch})"
+            "{commit} does not descend from the release pin {} (identical)",
+            pin.commit
         )));
     }
-    let after_pin = github_compare(pin.commit, commit).await?;
-    if after_pin != "ahead" {
+    if !git_commit_exists(&repo, pin.commit).await?
+        || !git_is_ancestor(&repo, pin.commit, commit).await?
+    {
         return Ok(Err(format!(
-            "{commit} does not descend from the release pin {} (compare status {after_pin})",
+            "{commit} does not descend from the release pin {}",
             pin.commit
         )));
     }
     Ok(Ok(()))
 }
 
-/// GitHub's comparison of `base...head` on NixOS/nixpkgs: `ahead` when head
-/// descends from base, `identical`, `behind` or `diverged`.
-async fn github_compare(base: &str, head: &str) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .no_gzip()
-        .https_only(true)
-        .timeout(CHANNEL_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("tiaris-nest/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("build GitHub client")?;
-    let response = client
-        .get(format!("{GITHUB_COMPARE}/{base}...{head}?per_page=1"))
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .context("compare commits on GitHub")?;
-    if !response.status().is_success() {
-        bail!("GitHub compare returned {}", response.status());
-    }
-    let body = crate::bounded_io::response_bytes(response, MAX_GITHUB_RESPONSE_BYTES).await?;
-    compare_status(&body)
+fn git_command(repo: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("LANG", "C");
+    command
 }
 
-fn compare_status(body: &[u8]) -> Result<String> {
-    let value: Value = serde_json::from_slice(body).context("parse GitHub compare")?;
-    match value.get("status").and_then(Value::as_str) {
-        Some(status @ ("ahead" | "behind" | "identical" | "diverged")) => Ok(status.to_string()),
-        _ => bail!("GitHub compare has no status"),
+async fn ensure_bare_provenance_repo(repo: &Path) -> Result<()> {
+    if repo.exists() {
+        let mut check = git_command(repo);
+        check.args(["rev-parse", "--is-bare-repository"]);
+        if let Ok(output) = run_bounded_command(
+            check,
+            CHANNEL_TIMEOUT,
+            GIT_STDOUT_MAX_BYTES,
+            GIT_STDERR_MAX_BYTES,
+            "git rev-parse",
+        )
+        .await
+        {
+            if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true" {
+                return Ok(());
+            }
+        }
+        let path = repo.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || local_work::remove_private_tree(&path)).await;
+    }
+    create_private_dir(repo)?;
+    let mut init = tokio::process::Command::new("git");
+    init.args(["init", "--bare", "--quiet"])
+        .arg(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("LANG", "C");
+    let output = run_bounded_command(
+        init,
+        CHANNEL_TIMEOUT,
+        GIT_STDOUT_MAX_BYTES,
+        GIT_STDERR_MAX_BYTES,
+        "git init",
+    )
+    .await?;
+    if !output.status.success() {
+        bail!(
+            "git init provenance cache failed: {}",
+            tail(&String::from_utf8_lossy(&output.stderr), 300)
+        );
+    }
+    Ok(())
+}
+
+async fn git_fetch_provenance(
+    repo: &Path,
+    origin: &str,
+    refspec: &str,
+    shallow_since: Option<i64>,
+    unshallow: bool,
+) -> Result<()> {
+    let mut fetch = git_command(repo);
+    fetch.args(["-c", "protocol.version=2"]).args([
+        "fetch",
+        "--no-tags",
+        "--quiet",
+        "--filter=tree:0",
+    ]);
+    if unshallow {
+        fetch.arg("--unshallow");
+    } else if let Some(since) = shallow_since {
+        fetch.arg(format!("--shallow-since={since}"));
+    }
+    fetch.arg(origin).arg(refspec);
+    let output = run_bounded_command(
+        fetch,
+        GIT_PROVENANCE_TIMEOUT,
+        GIT_STDOUT_MAX_BYTES,
+        GIT_STDERR_MAX_BYTES,
+        "git fetch nixpkgs provenance",
+    )
+    .await?;
+    if !output.status.success() {
+        bail!(
+            "git fetch nixpkgs provenance failed: {}",
+            tail(&String::from_utf8_lossy(&output.stderr), 300)
+        );
+    }
+    Ok(())
+}
+
+async fn git_commit_exists(repo: &Path, commit: &str) -> Result<bool> {
+    let mut command = git_command(repo);
+    command.args(["cat-file", "-e", &format!("{commit}^{{commit}}")]);
+    let output = run_bounded_command(
+        command,
+        CHANNEL_TIMEOUT,
+        GIT_STDOUT_MAX_BYTES,
+        GIT_STDERR_MAX_BYTES,
+        "git cat-file",
+    )
+    .await?;
+    Ok(output.status.success())
+}
+
+async fn git_is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let mut command = git_command(repo);
+    command.args(["merge-base", "--is-ancestor", ancestor, descendant]);
+    let output = run_bounded_command(
+        command,
+        CHANNEL_TIMEOUT,
+        GIT_STDOUT_MAX_BYTES,
+        GIT_STDERR_MAX_BYTES,
+        "git merge-base",
+    )
+    .await?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-base failed: {}",
+            tail(&String::from_utf8_lossy(&output.stderr), 300)
+        ),
     }
 }
 
