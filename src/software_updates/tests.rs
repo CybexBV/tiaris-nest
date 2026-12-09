@@ -1211,18 +1211,127 @@ async fn only_shipped_references_are_evaluated_never_organization_jobs() {
     }
 }
 
-#[test]
-fn provenance_needs_the_branch_to_contain_the_commit_after_the_pin() {
+#[tokio::test]
+async fn provenance_needs_the_branch_to_contain_the_commit_after_the_pin() {
+    let stores = stores("git-provenance").await;
+    let origin = stores.data.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    let git = |args: &[&str], date: Option<&str>| -> String {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(&origin)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
+        if let Some(d) = date {
+            cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "--quiet", "--initial-branch=nixos-26.11"], None);
+    // Allow partial clone (--filter=tree:0) against this local file:// origin.
+    git(&["config", "uploadpack.allowFilter", "true"], None);
+    std::fs::write(origin.join("a"), "1").unwrap();
+    git(&["add", "."], None);
+    git(
+        &["commit", "--quiet", "-m", "before pin"],
+        Some("1790000000 +0000"),
+    );
+    let before_pin = git(&["rev-parse", "HEAD"], None);
+
+    std::fs::write(origin.join("a"), "2").unwrap();
+    git(
+        &["commit", "--quiet", "-am", "pin"],
+        Some("1796208495 +0000"),
+    );
+    let pin_commit = git(&["rev-parse", "HEAD"], None);
+
+    // Side fork commit that diverges from the pin and is not on nixos-26.11.
+    git(&["checkout", "--quiet", "-b", "fork"], None);
+    std::fs::write(origin.join("a"), "fork").unwrap();
+    git(
+        &["commit", "--quiet", "-am", "fork commit"],
+        Some("1796300000 +0000"),
+    );
+    let fork_commit = git(&["rev-parse", "HEAD"], None);
+
+    // Advance nixos-26.11 twice after the pin.
+    git(&["checkout", "--quiet", "nixos-26.11"], None);
+    std::fs::write(origin.join("a"), "3").unwrap();
+    git(
+        &["commit", "--quiet", "-am", "after pin 1"],
+        Some("1796300000 +0000"),
+    );
+    let after_pin_1 = git(&["rev-parse", "HEAD"], None);
+    std::fs::write(origin.join("a"), "4").unwrap();
+    git(
+        &["commit", "--quiet", "-am", "after pin 2"],
+        Some("1796400000 +0000"),
+    );
+    let after_pin_2 = git(&["rev-parse", "HEAD"], None);
+
+    let pin_static: &'static str = Box::leak(pin_commit.clone().into_boxed_str());
+    let pin = ReleasePin {
+        commit: pin_static,
+        release: "26.11",
+        last_modified: 1_796_208_495,
+    };
+    let origin_url = format!("file://{}", origin.display());
+
+    // Ancestor of tip and tip itself after pin are both accepted.
     assert_eq!(
-        compare_status(br#"{"status":"ahead","ahead_by":3}"#).unwrap(),
-        "ahead"
+        provenance_with_origin(&stores.data, &origin_url, &pin, &after_pin_1)
+            .await
+            .unwrap(),
+        Ok(())
     );
     assert_eq!(
-        compare_status(br#"{"status":"diverged"}"#).unwrap(),
-        "diverged"
+        provenance_with_origin(&stores.data, &origin_url, &pin, &after_pin_2)
+            .await
+            .unwrap(),
+        Ok(())
     );
-    assert!(compare_status(br#"{"status":"unknown"}"#).is_err());
-    assert!(compare_status(b"not json").is_err());
+    // Identical to pin is rejected.
+    assert!(
+        provenance_with_origin(&stores.data, &origin_url, &pin, &pin_commit)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    // Commit before pin is rejected.
+    assert!(
+        provenance_with_origin(&stores.data, &origin_url, &pin, &before_pin)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    // Diverged fork commit is rejected.
+    assert!(
+        provenance_with_origin(&stores.data, &origin_url, &pin, &fork_commit)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    // Unreachable origin returns Err (retryable network/git error), not Ok(Err).
+    assert!(
+        provenance_with_origin(
+            &stores.data,
+            "file:///nonexistent/tiaris-provenance-origin",
+            &pin,
+            &after_pin_1,
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[test]
@@ -1466,18 +1575,19 @@ async fn only_an_updated_nest_looks_at_the_channel_when_it_starts() {
     assert!(updated_nest_has_not_looked(data).await);
 }
 
-/// Provenance of a real commit through the GitHub API, against every
-/// release pin. Not part of CI. Set `TIARIS_SOFTWARE_UPDATE_COMMIT`.
+/// Provenance of a real commit via git against every release pin. Not part of
+/// CI. Set `TIARIS_SOFTWARE_UPDATE_COMMIT`.
 #[tokio::test]
 #[ignore]
 async fn real_commit_provenance() {
+    let stores = stores("real-provenance").await;
     let commit = std::env::var("TIARIS_SOFTWARE_UPDATE_COMMIT").unwrap();
     for pin in release_pin::release_pins() {
         eprintln!(
             "provenance at {} ({}): {:?}",
             pin.commit,
             pin.channel(),
-            verify_provenance(pin, &commit).await
+            verify_provenance(&stores.data, pin, &commit).await
         );
     }
 }
