@@ -69,7 +69,7 @@
     },
     "workstation_runtime": {
       "installer_target_minimum": "1.0.15",
-      "managed_update_minimum": "1.0.27"
+      "managed_update_minimum": "1.0.63"
     },
     "features": {
       "classroom-gnome-taskbar-dock": {
