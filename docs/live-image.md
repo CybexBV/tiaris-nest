@@ -157,7 +157,10 @@ mode 0700. Keep the TLS files under operator control. This directory also
 holds the private journal and encrypted work. Losing the state disk can lose
 work that Manage has not received. A missing journal or mismatched key after
 initialization requires recovery of the original state. Never initialize over
-an existing sitting.
+an existing sitting. The Nest also stores a separate list of the room's
+network addresses. If the journal fails, those computers fall back to local
+boot and unrelated installations can continue. If the list is unavailable
+too, all computers fall back to local boot until the records are restored.
 
 Use an authorized local console as root or as the Nest service user. Issue
 one code per staff browser and give it directly to the named invigilator.
@@ -175,7 +178,8 @@ the room is released.
 
 After a move, the spare waits until 75 seconds after the previous writer's
 last contact. If that time is unknown it waits a full 75 seconds. Only skip
-the wait after physically confirming the old PC is off. At the deadline the
+the wait after physically confirming the old PC is off. To reuse that PC
+as a spare, restart it and admit the new boot. At the deadline the
 editor stops. The Nest allows two minutes for a checkpoint in transit, then
 accepts only final submissions and retries of confirmed saves. Explicitly
 review missing work before choosing a recovered or empty final.
@@ -183,6 +187,10 @@ review missing work before choosing a recovered or empty final.
 A sitting first received after its end is returned as cancelled. A sitting
 already held when the WAN failed stays with this Nest until all work is
 accounted for. Keep it online after release until central collection has
-succeeded. Use the local retry action for parked uploads after investigating
+succeeded. A refused report pauses all uploads. Check clock synchronization
+and the selected image on the Nest before retrying. If the Nest is permanently
+lost, isolate it before a Manager closes the sitting as lost in Manage. This
+permanently stops acceptance of further files from that sitting.
+Use the local retry action for parked uploads after investigating
 the reported cause. If the collection window has closed, a Manager can
 authorize another 24 hours for the original finals in Manage.

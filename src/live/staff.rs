@@ -489,6 +489,8 @@ label{display:block;margin:8px 0}label span{display:block;color:var(--muted);fon
 input{font:inherit;padding:8px;border:1px solid var(--line);border-radius:6px;width:100%;max-width:320px;background:var(--bg);color:var(--fg)}
 button{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);cursor:pointer;margin:2px}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button.danger{color:var(--bad)}
+dialog{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;max-width:min(440px,92vw);overflow-wrap:anywhere}
+dialog::backdrop{background:#0007}dialog button{display:block;width:100%;margin:8px 0}
 button:disabled{opacity:.45;cursor:default}
 table{width:100%;border-collapse:collapse;margin-top:12px}th,td{text-align:left;padding:6px;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-size:13px;color:var(--muted);font-weight:600}.muted{color:var(--muted);font-size:13px}
@@ -510,10 +512,11 @@ const T = NL ? {
  signin:"Aanmelden", signin_help:"Vraag ICT om een eenmalige code voor dit apparaat.", code:"Code", name:"Uw naam", signin_button:"Aanmelden",
  logout:"Afmelden", pc:"Pc", status:"Status", saved:"Laatst opgeslagen", ends:"Eindtijd", history:"Geschiedenis",
  admit:"Toelaten", admit_all:"Alle wachtende pc's toelaten", end_now:"Nu beëindigen", cancel:"Annuleren", release:"Pc's vrijgeven (naar Windows)",
- retry:"Opnieuw versturen", move:"Verplaatsen naar…", extend:"Verlengen", no_seat:"Afronden zonder pc", changed:"De toets is gewijzigd. De actie is niet uitgevoerd.", refresh_error:"Kan de Nest niet bereiken.",
+ retry:"Opnieuw versturen", move:"Verplaatsen naar", extend:"Verlengen", no_seat:"Afronden zonder pc", changed:"De toets is gewijzigd. De actie is niet uitgevoerd.", refresh_error:"Kan de Nest niet bereiken.",
  confirm_end:"De toets voor iedereen nu beëindigen?", confirm_cancel:"Deze toets annuleren? Pc's starten weer Windows.",
  confirm_release:"Alle pc's vrijgeven? Ze starten daarna Windows.", confirm_no_seat:"Inleveren zonder deze pc? Het laatste opgeslagen werk (of niets) wordt ingeleverd.",
- ask_move:"Naar welke pc (label)?", ask_off:"Is de oude pc uitgeschakeld? OK = ja (direct verder), Annuleren = nee (75 s wachten).",
+ wait:"Doorgaan na de wachttijd (max. 75 s)", off:"De oude pc staat uit. Nu doorgaan", retired:"Start opnieuw en laat de pc opnieuw toe.",
+ failed:"Controleer de actuele status van de pc en probeer het opnieuw.", invalid_code:"Controleer de naam en vraag ICT om een nieuwe code.",
  ask_minutes:"Hoeveel minuten extra (1–120)?", new_start:"Nieuwe start wacht", spare:"reserve", no_sitting:"Er is geen toets op deze Nest.",
  waiting_manage:"Wacht op bevestiging van Tiaris.", phases:{prepared:"voorbereid",waiting:"wacht op start",running:"bezig",collecting:"inleveren",complete:"alles ingeleverd",released:"vrijgegeven",cancelled:"geannuleerd"},
  statuses:{waiting:"wacht",ready:"klaar",running:"bezig",saved:"opgeslagen",final:"ingeleverd",offline:"offline",spare:"reserve"},
@@ -522,10 +525,11 @@ const T = NL ? {
  signin:"Sign in", signin_help:"Ask IT for a one-time code for this device.", code:"Code", name:"Your name", signin_button:"Sign in",
  logout:"Sign out", pc:"PC", status:"Status", saved:"Last saved", ends:"Ends", history:"History",
  admit:"Admit", admit_all:"Admit all waiting PCs", end_now:"End now", cancel:"Cancel", release:"Release PCs (to Windows)",
- retry:"Send again", move:"Move to…", extend:"Extend", no_seat:"Hand in without PC", changed:"The session changed. Your action was not applied.", refresh_error:"Cannot reach the Nest.",
+ retry:"Send again", move:"Move to", extend:"Extend", no_seat:"Hand in without PC", changed:"The session changed. Your action was not applied.", refresh_error:"Cannot reach the Nest.",
  confirm_end:"End the exam for everyone now?", confirm_cancel:"Cancel this exam? PCs start Windows again.",
  confirm_release:"Release all PCs? They start Windows next.", confirm_no_seat:"Hand in without this PC? The last saved work (or nothing) is handed in.",
- ask_move:"To which PC (label)?", ask_off:"Is the old PC switched off? OK = yes (continue at once), Cancel = no (wait 75 s).",
+ wait:"Continue after the safety wait (up to 75 s)", off:"The old PC is off. Continue now", retired:"Restart this PC and admit it again.",
+ failed:"Check the current PC status and try again.", invalid_code:"Check the name and ask IT for a new code.",
  ask_minutes:"How many extra minutes (1–120)?", new_start:"New start waiting", spare:"spare", no_sitting:"There is no exam on this Nest.",
  waiting_manage:"Waiting for Tiaris to confirm.", phases:{prepared:"prepared",waiting:"waiting for start",running:"running",collecting:"handing in",complete:"all handed in",released:"released",cancelled:"cancelled"},
  statuses:{waiting:"waiting",ready:"ready",running:"running",saved:"saved",final:"handed in",offline:"offline",spare:"spare"},
@@ -545,15 +549,27 @@ async function call(method, path, body) {
 }
 function say(text) { $("message").textContent = text || ""; }
 async function act(sitting_id, kind) {
-  const r = await call("POST", "/live/staff/v1/action", Object.assign({sitting_id, id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()}, kind));
-  say(r.status === 200 ? "" : r.data.error_code === "sitting_changed" ? T.changed : (r.data.error_code || String(r.status)));
+  try {
+    const r = await call("POST", "/live/staff/v1/action", Object.assign({sitting_id, id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()}, kind));
+    say(r.status === 200 ? "" : r.data.error_code === "sitting_changed" ? T.changed : T.failed);
+  } catch (_) { say(T.refresh_error); }
   refresh();
+}
+function handover(title, seat, send) {
+  const box = el("dialog", {}, el("h2", {}, title), el("p", {}, T.saved + " · " + time(seat.saved_at)));
+  box.setAttribute("aria-label", title);
+  const proceed = off => { box.close(); send(off); };
+  box.append(button(T.cancel, () => box.close()), button(T.wait, () => proceed(false)), button(T.off, () => proceed(true)));
+  box.addEventListener("close", () => box.remove(), {once:true});
+  document.body.append(box);
+  box.showModal();
 }
 function seatRow(s, sitting) {
   const status = sitting.statuses[sitting.seats.indexOf(s)];
   const tr = el("tr");
   tr.append(el("td", {}, el("strong", {}, s.label), el("div", {class:"muted"}, s.mac)));
-  const st = el("td", {}, el("span", {class:"st st-" + status}, (T.statuses[status] || status) + (s.attempt_id ? "" : " · " + T.spare)));
+  const st = el("td", {}, el("span", {class:"st st-" + status}, (T.statuses[status] || status) + (s.attempt_id || s.retired ? "" : " · " + T.spare)));
+  if (s.retired) st.append(el("div", {class:"muted"}, T.retired));
   if (s.editable_after && new Date(s.editable_after) > new Date(view.now)) st.append(el("div", {class:"muted"}, T.editable_after + " " + time(s.editable_after)));
   if (s.final) {
     st.append(el("div", {class:"muted"}, s.final.received_at ? T.received + " " + time(s.final.received_at) : (s.final.problem ? T.upload_problem + ": " + s.final.problem : "")));
@@ -565,15 +581,14 @@ function seatRow(s, sitting) {
   const open = ["prepared", "waiting", "running", "collecting"].includes(sitting.phase);
   if (pending.length && (open || sitting.phase === "complete")) buttons.append(button(T.admit, () => {
     const takeover = s.sessions.some((x) => x.admitted);
-    act(sitting.id, {type:"admit", mac:s.mac, session: pending[pending.length - 1].id, pc_off: takeover ? confirm(T.ask_off) : false});
+    const send = pc_off => act(sitting.id, {type:"admit", mac:s.mac, session:pending[pending.length - 1].id, pc_off});
+    if (takeover) handover(T.admit + " " + s.label, s, send); else send(false);
   }));
   if (s.attempt_id && !s.final && open) {
-    buttons.append(button(T.move, () => {
-      const label = prompt(T.ask_move); if (!label) return;
-      const to = sitting.seats.find((x) => x.label.toLowerCase() === label.trim().toLowerCase());
-      if (!to) { say(label + "?"); return; }
-      act(sitting.id, {type:"move", attempt_id:s.attempt_id, to_mac:to.mac, pc_off: confirm(T.ask_off)});
-    }));
+    for (const to of sitting.seats.filter(x => !x.attempt_id && !x.retired && x.sessions.some(y => y.admitted))) {
+      buttons.append(button(T.move + " " + to.label, () => handover(s.label + " → " + to.label, s,
+        pc_off => act(sitting.id, {type:"move", attempt_id:s.attempt_id, to_mac:to.mac, pc_off}))));
+    }
     if (!sitting.ended_at) buttons.append(button(T.extend, () => {
       const m = parseInt(prompt(T.ask_minutes, "10"), 10); if (m) act(sitting.id, {type:"extend", attempt_id:s.attempt_id, minutes:m});
     }));
@@ -598,7 +613,10 @@ function render() {
   box.append(el("p", {class:"muted"}, time(s.starts_at) + " – " + time(s.ends_at) + " · " + time(view.now)));
   if (s.waiting_for_manage) box.append(el("p", {class:"muted"}, T.waiting_manage));
   const bar = el("div");
-  bar.append(button(T.admit_all, () => act(s.id, {type:"admit_all"})));
+  if (["prepared", "waiting", "running", "collecting"].includes(s.phase)
+      && s.seats.some(x => x.sessions.length && !x.sessions.some(y => y.admitted))) {
+    bar.append(button(T.admit_all, () => act(s.id, {type:"admit_all"})));
+  }
   if (s.can.end_now) bar.append(button(T.end_now, () => { if (confirm(T.confirm_end)) act(s.id, {type:"end_now"}); }, "danger"));
   if (s.can.cancel) bar.append(button(T.cancel, () => { if (confirm(T.confirm_cancel)) act(s.id, {type:"cancel"}); }, "danger"));
   if (s.can.release) bar.append(button(T.release, () => { if (confirm(T.confirm_release)) act(s.id, {type:"release"}); }, "primary"));
@@ -618,7 +636,7 @@ async function refresh() {
 $("signin-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const r = await call("POST", "/live/staff/v1/enroll", {code: $("code").value, name: $("name").value});
-  say(r.status === 200 ? "" : (r.data.error_code || String(r.status)));
+  say(r.status === 200 ? "" : T.invalid_code);
   $("code").value = ""; refresh();
 });
 $("logout").addEventListener("click", async () => { await call("POST", "/live/staff/v1/logout"); refresh(); });

@@ -52,9 +52,15 @@ impl LiveConfig {
         } else {
             crate::config::normalize_absolute_config_path("live.state_dir", &self.state_dir)?
         };
-        self.listen_addr
+        let listener = self
+            .listen_addr
             .parse::<std::net::SocketAddr>()
             .map_err(|_| anyhow::anyhow!("live.listen_addr must be an address and port"))?;
+        if self.image_root == Self::default().image_root
+            && (listener.port() != 8443 || self.public_port != 8443)
+        {
+            bail!("the appliance firewall and Live image require HTTPS port 8443");
+        }
         self.public_host = self.public_host.trim().to_ascii_lowercase();
         if !self.public_host.is_empty() && !valid_host(&self.public_host) {
             bail!("live.public_host must be a DNS name or IP address");
@@ -115,6 +121,11 @@ mod tests {
         };
         config.normalize(Path::new("/d")).unwrap();
         assert_eq!(config.public_host, "nest.school.example");
+        let mut config = LiveConfig {
+            listen_addr: "0.0.0.0:8444".into(),
+            ..LiveConfig::default()
+        };
+        assert!(config.normalize(Path::new("/d")).is_err());
         let mut config = LiveConfig {
             listen_addr: "nope".into(),
             ..LiveConfig::default()
