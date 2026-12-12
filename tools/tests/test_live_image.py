@@ -31,6 +31,7 @@ class LiveImageTest(unittest.TestCase):
             "format": "live-squashfs-v1", "live_protocol": 1,
             "manage_source_revision": "a" * 40, "nixpkgs_revision": "b" * 40,
             "kernel_cmdline_template": "quiet tiaris.live_url={live_url}",
+            "uki_cmdline_template": "quiet tiaris.live_origin={live_origin} tiaris.live_url={live_url}",
             "trust": {"anchors_sha256": ["e" * 64]},
             "components": {name: tool["component"](self.image / name, limit)
                            for name, limit in tool["LIMITS"].items() if name != "manifest.json"},
@@ -120,10 +121,11 @@ class LiveImageTest(unittest.TestCase):
 
     def test_efi_boot_uses_stable_root_digest_and_private_https_origin(self):
         def command(origin):
-            return efi["command_line"]("tiaris.live_url={live_url}", "a" * 64, origin,
-                                       "http://nest.test")
+            template = "tiaris.live_origin={live_origin} tiaris.live_url={live_url}"
+            return efi["command_line"](template, "a" * 64, origin, "http://nest.test")
         valid = command("https://nest.test:8443")
         self.assertIn("/" + "a" * 64 + "/live.squashfs", valid)
+        self.assertIn("tiaris.live_origin=https://nest.test:8443 ", valid)
         for origin in ("http://nest.test", "https://guest@nest.test", "https://nest.test?",
                        "https://nest.test:65536", "https://nest.test/extra", "https://nest.test x"):
             with self.subTest(origin=origin), self.assertRaises(ValueError):

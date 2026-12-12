@@ -22,5 +22,5 @@ live {
   manageSourceRevision = source.revision;
   runtimeVersion = source.runtime_version;
   nixpkgsRevision = pin.revision;
-  liveTrustCertificates = [ ca ];
+  liveTrustCertificates = ca;
 }

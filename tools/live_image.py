@@ -104,6 +104,8 @@ def build_details(source, record):
             and template.split()[-1] == "tiaris.live_url={live_url}"
             and not set("$\"'\\`;|&#{}").intersection(template.split("tiaris.live_url=")[0]),
             "Invalid Live command template")
+    uki = template.replace("tiaris.live_url=", "tiaris.live_origin={live_origin} tiaris.live_url=")
+    require(build.get("uki_cmdline_template") == uki, "Live EFI and kernel parameters differ")
     if "context" in build:
         context = build["context"]
         require(isinstance(context, dict) and context.get("cpio_path") == "etc/tiaris-live/context.json",

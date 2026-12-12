@@ -25,7 +25,7 @@ def command_line(template, digest, live_origin, image_origin):
                                    for label in parsed.hostname.split(".")):
             raise ValueError("invalid Live host or port")
     image = f"{image_origin}/live/v1/image/{digest}/live.squashfs"
-    command = template.replace("{live_url}", image) + " tiaris.live_origin=" + live_origin
+    command = template.replace("{live_url}", image).replace("{live_origin}", live_origin)
     if not command.isascii() or not command.isprintable() or len(command) > 2047:
         raise ValueError("invalid kernel command line")
     return command
@@ -42,7 +42,7 @@ def build(args):
         signed = Path(work) / "live.efi"
         record, _ = live_image.authenticated_record(source / live_image.MANIFEST,
                                                      args.trusted_public_key)
-        template = live_image.build_details(source, record)["kernel_cmdline_template"]
+        template = live_image.build_details(source, record)["uki_cmdline_template"]
         command = command_line(template, record["components"]["live.squashfs"]["sha256"],
                                args.live_origin, args.image_origin)
         subprocess.run([
