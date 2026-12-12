@@ -102,6 +102,44 @@ impl Store {
         serde_json::from_slice(&fs::read(&path)?).context("the Live journal is damaged")
     }
 
+    /// Persist the boot fence before accepting a new room. A crash before
+    /// the journal rename can then only protect extra PCs. All MACs from
+    /// the prior sitting stay covered through its Windows return period.
+    pub fn protect_boot(&self, journal: &super::custody::Journal) -> Result<()> {
+        let Some(active) = &journal.active else {
+            return Ok(());
+        };
+        let mut macs: Vec<_> = active
+            .seats
+            .iter()
+            .map(|s| s.mac.as_str())
+            .chain(journal.returns.iter().map(|r| r.mac.as_str()))
+            .collect();
+        macs.sort_unstable();
+        macs.dedup();
+        let data = macs.join("\n");
+        let digest = super::wire::sha256_hex(data.as_bytes());
+        let index = format!("{digest}\n{data}");
+        let path = self.dir.join("boot-macs");
+        if fs::read_to_string(&path).ok().as_deref() != Some(&index) {
+            write_atomic(&path, index.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Missing or corrupt index means that the room cannot be narrowed.
+    pub fn protected_macs(dir: &Path) -> Option<Vec<String>> {
+        let text = fs::read_to_string(dir.join("boot-macs")).ok()?;
+        let (digest, data) = text.split_once('\n')?;
+        if super::wire::sha256_hex(data.as_bytes()) != digest
+            || data.is_empty()
+            || !data.lines().all(super::wire::is_canonical_mac)
+        {
+            return None;
+        }
+        Some(data.lines().map(String::from).collect())
+    }
+
     pub fn save_journal<T: Serialize>(&self, journal: &T) -> Result<()> {
         let bytes = serde_json::to_vec(journal)?;
         ensure!(

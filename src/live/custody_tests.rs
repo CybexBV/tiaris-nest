@@ -166,6 +166,31 @@ fn readiness_requires_contact_from_the_admitted_boot_including_the_spare() {
 }
 
 #[test]
+fn moving_to_a_waiting_spare_does_not_admit_it() {
+    let (mut journal, start) = held();
+    let s = sitting(&mut journal);
+    let (old, _) = join(s, A1, start);
+    admit(s, A1, start);
+    save(s, &old, &meta(att1(), 1, 1, false, b"work"), start).unwrap();
+    let (spare, _) = join(s, A3, start);
+    act(
+        s,
+        StaffActionKind::Move {
+            attempt_id: att1(),
+            to_mac: A3.into(),
+            pc_off: true,
+        },
+        &HashMap::new(),
+        start,
+    )
+    .unwrap();
+    assert_eq!(s.seat_state(&spare, start).unwrap().attempt_id, None);
+    assert!(s.restore(&spare, att1(), 2).is_err());
+    admit(s, A3, start);
+    assert_eq!(s.restore(&spare, att1(), 2).unwrap().unwrap().sequence, 1);
+}
+
+#[test]
 fn a_moved_attempt_waits_for_the_old_writer() {
     let (mut journal, start) = held();
     let s = sitting(&mut journal);

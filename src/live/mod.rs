@@ -85,9 +85,10 @@ struct Hold {
 pub(crate) struct Core {
     store: Option<Arc<Store>>,
     store_problem: Option<String>,
-    /// Custody exists but could not be read: which PCs a sitting holds is
-    /// unknown, so no PC may fall through to the normal boot menu.
+    /// When both the journal and the separate boot list are unreadable,
+    /// all PCs must return to Windows until IT recovers the records.
     journal_unknown: bool,
+    protected_macs: Option<Vec<String>>,
     journal: Journal,
     image: Option<Arc<AdmittedImage>>,
     image_problem: Option<String>,
@@ -103,6 +104,7 @@ impl Core {
     /// Writes the journal; every acknowledgement waits for this.
     fn persist(&mut self) -> Result<()> {
         let store = self.store.as_ref().context("Live custody is not open")?;
+        store.protect_boot(&self.journal)?;
         store.save_journal(&self.journal)?;
         self.floor_saved = self.journal.time_floor;
         Ok(())
@@ -141,6 +143,7 @@ impl Live {
                     warn!(error = %error, "Tiaris Live custody cannot be read");
                     core.store_problem = Some(format!("{error:#}"));
                     core.journal_unknown = true;
+                    core.protected_macs = Store::protected_macs(&config.live.state_dir);
                 }
             }
         }
@@ -482,6 +485,13 @@ impl Live {
         }
         let mut core = self.core.lock().await;
         if core.journal_unknown {
+            if core
+                .protected_macs
+                .as_ref()
+                .is_some_and(|macs| !macs.iter().any(|pc| pc == mac))
+            {
+                return None;
+            }
             return Some(boot::windows_script(boot::WindowsReason::NotReady(
                 "the Nest cannot read its Live records".into(),
             )));
@@ -701,6 +711,7 @@ pub(crate) mod tests {
         let mut journal = Journal::new();
         let plan = Plan::parse(plan_value(starts_in), ORG).unwrap();
         assert!(journal.accept(plan, Utc::now()));
+        store.protect_boot(&journal).unwrap();
         store.save_journal(&journal).unwrap();
         (dir, config)
     }
@@ -718,8 +729,20 @@ pub(crate) mod tests {
         assert!(script.ends_with("set tiaris-local-handoff 1\nexit 1\n"));
         assert!(live.boot_script(OTHER, base).await.is_none());
 
-        // Unreadable custody: no computer may reach the menu.
+        // Unreadable journal: unrelated installations still work when the
+        // small, independent list of reserved PCs can be verified.
         std::fs::write(config.live.state_dir.join("journal.json"), b"{not json").unwrap();
+        let broken = Live::new(&config);
+        assert!(
+            broken
+                .boot_script(SEAT, base)
+                .await
+                .unwrap()
+                .contains("cannot read its Live records")
+        );
+        assert!(broken.boot_script(OTHER, base).await.is_none());
+        // Both records unreadable: never guess which PCs the Nest holds.
+        std::fs::write(config.live.state_dir.join("boot-macs"), b"truncated").unwrap();
         let broken = Live::new(&config);
         for mac in [SEAT, OTHER] {
             let script = broken.boot_script(mac, base).await.unwrap();
