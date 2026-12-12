@@ -26,6 +26,9 @@ const HANDOVER_SECONDS: i64 = 75;
 /// Manage refuses an end beyond 360 minutes after the start.
 const MAX_MINUTES_AFTER_START: i64 = 360;
 const MAX_EXTENSION_MINUTES: u32 = 120;
+/// A checkpoint sent just before the end may arrive just after it; refusing
+/// it would freeze the seat before it hands in (runtime.md §4.6).
+const LATE_SAVE_SECONDS: i64 = 120;
 const MAX_ACTIONS: usize = 1000;
 const STAFF_SESSION_HOURS: i64 = 12;
 
@@ -531,8 +534,14 @@ impl Sitting {
             .min(self.plan.starts_at + Duration::minutes(MAX_MINUTES_AFTER_START))
     }
 
+    /// When `attempt` stops: its deadline, or End now if earlier.
+    fn attempt_end(&self, attempt: &Attempt) -> DateTime<Utc> {
+        let deadline = self.deadline(attempt);
+        self.ended_at.map_or(deadline, |ended| ended.min(deadline))
+    }
+
     fn attempt_over(&self, attempt: &Attempt, now: DateTime<Utc>) -> bool {
-        now >= self.deadline(attempt) || self.ended_at.is_some_and(|ended| ended <= now)
+        now >= self.attempt_end(attempt)
     }
 
     pub fn phase(&self, now: DateTime<Utc>) -> Phase {
@@ -830,19 +839,7 @@ impl Sitting {
                 Err(Refusal::Conflict("final_exists"))
             };
         }
-        match self.phase(now) {
-            Phase::Running | Phase::Collecting => {}
-            Phase::Released | Phase::Cancelled | Phase::Complete => {
-                return Err(Refusal::Conflict("not_running"));
-            }
-            Phase::Prepared | Phase::Waiting => return Err(Refusal::Conflict("not_running")),
-        }
-        if attempt.editable_after.is_some_and(|after| after > now) {
-            return Err(Refusal::Conflict("not_running"));
-        }
-        if !request.is_final && self.attempt_over(attempt, now) {
-            return Err(Refusal::Conflict("collecting"));
-        }
+        // A retry of an acknowledged checkpoint always gets its receipt.
         if let Some(checkpoint) = &attempt.checkpoint {
             if request.sequence < checkpoint.sequence {
                 return Err(Refusal::Conflict("stale_sequence"));
@@ -855,6 +852,20 @@ impl Sitting {
                     return Ok(Some(receipt(checkpoint, false)));
                 }
             }
+        }
+        match self.phase(now) {
+            Phase::Running | Phase::Collecting => {}
+            Phase::Released | Phase::Cancelled | Phase::Complete => {
+                return Err(Refusal::Conflict("not_running"));
+            }
+            Phase::Prepared | Phase::Waiting => return Err(Refusal::Conflict("not_running")),
+        }
+        if attempt.editable_after.is_some_and(|after| after > now) {
+            return Err(Refusal::Conflict("not_running"));
+        }
+        let late = now >= self.attempt_end(attempt) + Duration::seconds(LATE_SAVE_SECONDS);
+        if !request.is_final && late {
+            return Err(Refusal::Conflict("collecting"));
         }
         Ok(None)
     }

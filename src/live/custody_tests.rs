@@ -282,11 +282,26 @@ fn saves_follow_their_sequence_and_end_in_one_final() {
         Err(Refusal::Conflict("stale_sequence"))
     );
 
-    // After the deadline only the final is taken, once.
-    let after = start + Duration::minutes(61);
+    // A checkpoint racing the deadline is still taken (the seat would
+    // freeze on a 409 before handing in); later only the final is taken.
+    let end = start + Duration::minutes(60);
+    let racing = meta(att1(), 1, 3, false, b"racing");
     assert_eq!(
-        s.check_save(&id, &meta(att1(), 1, 3, false, b"three"), after),
+        s.check_save(&id, &racing, end + Duration::seconds(30)),
+        Ok(None)
+    );
+    let after = start + Duration::minutes(63);
+    assert_eq!(
+        s.check_save(&id, &racing, after),
         Err(Refusal::Conflict("collecting"))
+    );
+    // ... unless it is the retry of one already acknowledged.
+    assert_eq!(
+        s.check_save(&id, &meta(att1(), 1, 2, false, b"two"), after)
+            .unwrap()
+            .unwrap()
+            .sequence,
+        2
     );
     assert_eq!(s.seat_state(&id, after).unwrap().phase, "collecting");
     let last = meta(att1(), 1, 3, true, b"three");

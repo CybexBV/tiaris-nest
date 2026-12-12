@@ -559,7 +559,7 @@ impl Live {
             .as_ref()
             .is_some_and(|sitting| sitting.plan.image_id == image.id);
         let by_digest = component == image::SQUASHFS && image.squashfs_sha256() == key;
-        if !pinned || !(image.id == key || by_digest) {
+        if !pinned || !(image.id == key || by_digest) || !image.still_intact() {
             return None;
         }
         image.component(component)?;
