@@ -134,3 +134,55 @@ a different image retains the previous directory. To roll back, run the
 same command with the previous approved image and manifest while idle.
 Never remove a directory referenced by a held sitting. Await a fresh
 signed readiness report and rehearse the room after changing the image.
+
+## Prepare local operation
+
+In the appliance configuration, set `[live] trusted_public_keys` to an array
+of authorized Ed25519 public keys. An empty array uses the appliance update
+key. Set `public_host` to the LAN name or IP used in the signed origin.
+The default is the host from the server's public base URL. Use the appliance's
+standard port 8443. Its firewall opens this port when the image is selected.
+
+Provision these files in `/var/lib/tiaris-nest/state/agent/live/tls/` on
+the persistent state disk.
+
+| File | Contents |
+| --- | --- |
+| `server.pem` | Server certificate, then intermediate certificates in PEM |
+| `server.key` | Matching private key, readable only by the operator and Nest service |
+| `ca.pem` | Public trust anchor matching the certificate built into the image |
+
+The service user needs to own the enclosing `live` state directory with
+mode 0700. Keep the TLS files under operator control. This directory also
+holds the private journal and encrypted work. Losing the state disk can lose
+work that Manage has not received. A missing journal or mismatched key after
+initialization requires recovery of the original state. Never initialize over
+an existing sitting.
+
+Use an authorized local console as root or as the Nest service user. Issue
+one code per staff browser and give it directly to the named invigilator.
+
+```sh
+tiaris-live-staff-code --name "$INVIGILATOR" --hours 1
+```
+
+Open the staff link from Manage on the school LAN. Enter the code, check
+the room and image, and wait for the maintenance hold. Confirm the PCs in
+the room before admission. Only a session admitted by staff can access an
+assigned attempt. Test the page with the internet disconnected, keeping the
+local switch, DHCP and Nest available. Avoid closing the staff session until
+the room is released.
+
+After a move, the spare waits until 75 seconds after the previous writer's
+last contact. If that time is unknown it waits a full 75 seconds. Only skip
+the wait after physically confirming the old PC is off. At the deadline the
+editor stops. The Nest allows two minutes for a checkpoint in transit, then
+accepts only final submissions and retries of confirmed saves. Explicitly
+review missing work before choosing a recovered or empty final.
+
+A sitting first received after its end is returned as cancelled. A sitting
+already held when the WAN failed stays with this Nest until all work is
+accounted for. Keep it online after release until central collection has
+succeeded. Use the local retry action for parked uploads after investigating
+the reported cause. If the collection window has closed, a Manager can
+authorize another 24 hours for the original finals in Manage.
