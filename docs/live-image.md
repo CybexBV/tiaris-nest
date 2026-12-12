@@ -141,7 +141,9 @@ In the appliance configuration, set `[live] trusted_public_keys` to an array
 of authorized Ed25519 public keys. An empty array uses the appliance update
 key. Set `public_host` to the LAN name or IP used in the signed origin.
 The default is the host from the server's public base URL. Use the appliance's
-standard port 8443. Its firewall opens this port when the image is selected.
+standard port 8443. When the image is selected the appliance permits this port from private
+IPv4 ranges (RFC 1918) and IPv6 unique local addresses. Use a private school
+LAN and keep the port off public networks.
 
 Provision these files in `/var/lib/tiaris-nest/state/agent/live/tls/` on
 the persistent state disk.
@@ -172,7 +174,9 @@ tiaris-live-staff-code --name "$INVIGILATOR" --hours 1
 Open the staff link from Manage on the school LAN. Enter the code, check
 the room and image, and wait for the maintenance hold. Confirm the PCs in
 the room before admission. Only a session admitted by staff can access an
-assigned attempt. Test the page with the internet disconnected, keeping the
+assigned attempt. Bulk admission skips a PC with multiple waiting boots.
+Check its address and boot time in person before selecting the right request.
+If you cannot distinguish them, stop and involve IT. Test the page with the internet disconnected, keeping the
 local switch, DHCP and Nest available. Avoid closing the staff session until
 the room is released.
 
@@ -190,7 +194,12 @@ accounted for. Keep it online after release until central collection has
 succeeded. A refused report pauses all uploads. Check clock synchronization
 and the selected image on the Nest before retrying. If the Nest is permanently
 lost, isolate it before a Manager closes the sitting as lost in Manage. This
-permanently stops acceptance of further files from that sitting.
+permanently stops acceptance of further files from that sitting. A returning
+Nest archives its local work for the normal retention period only on a matching
+permanent closure from Manage. The staff page lists PCs without a confirmed
+receipt. A missing plan or a generic failure never triggers this.
+After archiving, the Windows boot preference lasts 15 minutes. Late polling
+clients still receive release answers throughout the retention period.
 Use the local retry action for parked uploads after investigating
 the reported cause. If the collection window has closed, a Manager can
 authorize another 24 hours for the original finals in Manage.

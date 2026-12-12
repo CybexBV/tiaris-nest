@@ -72,10 +72,27 @@ async fn cycle(state: &AppState) -> Result<bool> {
         snapshot(live, &mut core, opted, now)
     };
     let body = serde_json::to_vec(&report)?;
-    let (status, _, detail) = call(state, Method::POST, "/report", body, CALL_TIMEOUT).await?;
+    let (status, response, detail) =
+        call(state, Method::POST, "/report", body, CALL_TIMEOUT).await?;
     {
         let mut core = live.core.lock().await;
         let now = core.now();
+        if status == StatusCode::GONE
+            && close_lost(
+                &mut core,
+                report.sitting_id,
+                &response,
+                now,
+                live.config.retention_days,
+            )?
+        {
+            core.manage_at = Some(now);
+            core.manage_problem = None;
+            if let Ok(mut contacts) = live.contacts.lock() {
+                contacts.clear();
+            }
+            return Ok(false);
+        }
         if !status.is_success() {
             bail!("report: HTTP {status} {}", detail.unwrap_or_default());
         }
@@ -94,6 +111,40 @@ async fn cycle(state: &AppState) -> Result<bool> {
     }
     send_finals(state).await?;
     Ok(live.core.lock().await.journal.active.is_some())
+}
+
+// Only the specific 410 for this report can revoke local custody. Write
+// the archive and the new journal before releasing the slot in memory.
+fn close_lost(
+    core: &mut Core,
+    reported: Option<Uuid>,
+    body: &[u8],
+    now: DateTime<Utc>,
+    retention_days: u32,
+) -> Result<bool> {
+    let Some(s) = &core.journal.active else {
+        return Ok(false);
+    };
+    let id = s.sitting_id();
+    if reported != Some(id) {
+        return Ok(false);
+    }
+    let reply: serde_json::Value = serde_json::from_slice(body)?;
+    if reply["detail"]
+        != serde_json::json!({"phase":"lost", "organization_id":s.plan.organization_id,"sitting_id":id})
+    {
+        return Ok(false);
+    }
+    let store = core.store.as_ref().context("Live custody closed")?;
+    let mut next = core.journal.clone();
+    let held = next
+        .archive_lost(now, retention_days)
+        .context("no sitting")?;
+    store.archive(&id.to_string(), &held)?;
+    store.save_journal(&next)?;
+    core.journal = next;
+    warn!(sitting = %id, "Manage closed this Live sitting as lost. Local work archived without further uploads");
+    Ok(true)
 }
 
 async fn call(
@@ -348,6 +399,43 @@ mod tests {
 
     fn list(plans: Vec<serde_json::Value>) -> PlanList {
         serde_json::from_value(json!({ "version": 1, "plans": plans })).unwrap()
+    }
+
+    #[test]
+    fn only_a_matching_permanent_closure_archives_unconfirmed_work() {
+        let dir = std::env::temp_dir().join(format!("live-lost-{}", Uuid::new_v4()));
+        let store = std::sync::Arc::new(crate::live::Store::open(&dir).unwrap());
+        let mut core = Core {
+            store: Some(store.clone()),
+            journal: Journal::new(),
+            ..Core::default()
+        };
+        let now = Utc::now();
+        take_plans(&mut core, list(vec![plan_value(30)]), ORG, now);
+        let id = core.journal.active.as_ref().unwrap().sitting_id();
+        let reply = |org: &str, sitting: Uuid| {
+            serde_json::to_vec(
+                &json!({"detail":{"phase":"lost","organization_id":org,"sitting_id":sitting}}),
+            )
+            .unwrap()
+        };
+        for other in [
+            b"{}".to_vec(),
+            reply(ORG, Uuid::new_v4()),
+            reply("other", id),
+        ] {
+            assert!(!close_lost(&mut core, Some(id), &other, now, 7).unwrap());
+        }
+        assert!(close_lost(&mut core, Some(id), &reply(ORG, id), now, 7).unwrap());
+        let journal = store.load_journal::<Journal>().unwrap();
+        assert!(journal.active.is_none());
+        assert_eq!(journal.archived[0].lost.as_ref().unwrap().len(), 2);
+        assert!(dir.join(format!("archive/{id}.json")).is_file());
+        assert_eq!(
+            journal.due_for_purge(now + chrono::Duration::days(7)),
+            vec![id]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

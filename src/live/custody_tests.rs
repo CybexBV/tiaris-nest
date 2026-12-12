@@ -550,8 +550,8 @@ fn a_released_sitting_leaves_only_after_manage_stored_every_final() {
     assert!(s.undelivered(after).is_empty());
     assert!(journal.archive(after, 7).is_some());
     assert!(journal.active.is_none());
-    assert!(journal.returns_to_windows(A1, after + Duration::days(6)));
-    assert!(!journal.returns_to_windows(A1, after + Duration::days(8)));
+    assert!(journal.returns_to_windows(A1, after + Duration::minutes(14)));
+    assert!(!journal.returns_to_windows(A1, after + Duration::minutes(15)));
 }
 
 #[test]
@@ -708,4 +708,36 @@ fn recovery_preserves_the_original_save_time() {
     let recovered = s.attempt(att1()).unwrap().final_.as_ref().unwrap();
     assert_eq!(recovered.saved.saved_at, receipt.saved_at);
     assert_eq!(recovered.source, FinalSource::StaffRecovered);
+}
+
+#[test]
+fn bulk_admission_skips_ambiguous_boots_and_staff_choose_one() {
+    let (mut journal, start) = held();
+    let s = sitting(&mut journal);
+    let (first, _) = join(s, A1, start);
+    let (second, _) = join(s, A1, start);
+    let (other, _) = join(s, A2, start);
+    act(s, StaffActionKind::AdmitAll, &HashMap::new(), start).unwrap();
+    assert_eq!(
+        s.seat_state(&other, start).unwrap().attempt_id,
+        Some(att2())
+    );
+    for id in [&first, &second] {
+        assert_eq!(s.seat_state(id, start).unwrap().attempt_id, None);
+    }
+    let choose = |session| StaffActionKind::Admit {
+        mac: A1.into(),
+        session,
+        pc_off: false,
+    };
+    assert_eq!(
+        act(s, choose(None), &HashMap::new(), start),
+        Err(Refusal::Conflict("multiple_boots"))
+    );
+    act(s, choose(Some(first.clone())), &HashMap::new(), start).unwrap();
+    assert_eq!(
+        s.seat_state(&first, start).unwrap().attempt_id,
+        Some(att1())
+    );
+    assert_eq!(s.seat_state(&second, start), Err(Refusal::Unauthorized));
 }

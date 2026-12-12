@@ -32,7 +32,7 @@ const LATE_SAVE_SECONDS: i64 = 120;
 const MAX_ACTIONS: usize = 1000;
 const STAFF_SESSION_HOURS: i64 = 12;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Journal {
     pub schema: String,
     /// The latest time this journal saw: deadlines never move back with the clock.
@@ -76,6 +76,9 @@ pub struct Archived {
     pub sitting_id: Uuid,
     pub name: String,
     pub archived_at: DateTime<Utc>,
+    /// For an explicitly lost sitting, the PCs lacking a confirmed receipt.
+    #[serde(default)]
+    pub lost: Option<Vec<String>>,
     /// Its copies go then; None once they went.
     pub purge_after: Option<DateTime<Utc>>,
 }
@@ -390,7 +393,31 @@ impl Journal {
         if !self.ready_to_archive(now) {
             return None;
         }
+        self.finish_archive(now, retention_days, false)
+    }
+
+    /// The caller verified a permanent closure from Manage. Keep every
+    /// checkpoint and final for the normal retention period, without
+    /// manufacturing a receipt or waiting for one that can never arrive.
+    pub fn archive_lost(&mut self, now: DateTime<Utc>, retention_days: u32) -> Option<Sitting> {
+        self.finish_archive(now, retention_days, true)
+    }
+
+    fn finish_archive(
+        &mut self,
+        now: DateTime<Utc>,
+        retention_days: u32,
+        lost: bool,
+    ) -> Option<Sitting> {
         let sitting = self.active.take()?;
+        let missing = lost.then(|| {
+            sitting
+                .attempts
+                .iter()
+                .filter(|a| a.final_.as_ref().is_none_or(|f| f.received_at.is_none()))
+                .filter_map(|a| sitting.seat(&a.seat_mac).map(|s| s.label.clone()))
+                .collect()
+        });
         let until = now + Duration::days(i64::from(retention_days));
         self.farewells.retain(|farewell| farewell.until > now);
         self.farewells.extend(sitting.farewells(until));
@@ -399,13 +426,16 @@ impl Journal {
             self.returns.retain(|route| route.mac != seat.mac);
             self.returns.push(ReturnRoute {
                 mac: seat.mac.clone(),
-                until,
+                // A restart can still be in flight. Normal installs should
+                // resume after the booking's 15-minute changeover period.
+                until: now + Duration::minutes(15),
             });
         }
         self.archived.push(Archived {
             sitting_id: sitting.plan.sitting_id,
             name: sitting.plan.name.clone(),
             archived_at: now,
+            lost: missing,
             purge_after: Some(until),
         });
         Some(sitting)
@@ -428,6 +458,7 @@ impl Journal {
         {
             // Keep the ID so Manage cannot hand the same sitting out again.
             archived.purge_after = None;
+            archived.lost = None;
         }
     }
 
@@ -594,12 +625,18 @@ impl Sitting {
         self.attempts.iter().position(|a| a.id == id)
     }
 
-    /// The newest unrevoked seat session of `mac`, admitted or not.
-    pub fn latest_session(&self, mac: &str) -> Option<&SeatSession> {
-        self.sessions
+    /// Never pick the most recent of several boots. Staff must select
+    /// exactly which waiting session belongs to the PC in front of them.
+    fn single_pending(&self, mac: &str) -> Outcome<&SeatSession> {
+        let mut pending = self
+            .sessions
             .iter()
-            .rev()
-            .find(|s| s.mac == mac && s.revoked_at.is_none())
+            .filter(|s| s.mac == mac && s.revoked_at.is_none() && s.admitted_at.is_none());
+        let first = pending.next().ok_or(Refusal::Conflict("not_joined"))?;
+        if pending.next().is_some() {
+            return Err(Refusal::Conflict("multiple_boots"));
+        }
+        Ok(first)
     }
 
     fn admitted_session(&self, mac: &str) -> Option<&SeatSession> {
@@ -992,7 +1029,7 @@ impl Sitting {
                     .iter()
                     .filter(|seat| {
                         self.admitted_session(&seat.mac).is_none()
-                            && self.latest_session(&seat.mac).is_some()
+                            && self.single_pending(&seat.mac).is_ok()
                     })
                     .map(|seat| seat.mac.clone())
                     .collect();
@@ -1138,7 +1175,7 @@ impl Sitting {
         (after > now).then_some(after)
     }
 
-    /// Staff admit one session of `mac` (the newest when not named); every
+    /// Staff admit one session of `mac` (the sole waiting boot if unnamed); every
     /// other session of that PC stops working.
     fn admit(
         &mut self,
@@ -1156,10 +1193,7 @@ impl Sitting {
                 .find(|s| s.id == id && s.mac == mac && s.revoked_at.is_none())
                 .map(|s| s.id.clone())
                 .ok_or(Refusal::Conflict("session_gone"))?,
-            None => self
-                .latest_session(mac)
-                .map(|s| s.id.clone())
-                .ok_or(Refusal::Conflict("not_joined"))?,
+            None => self.single_pending(mac)?.id.clone(),
         };
         // An old writer can still poll for release but cannot see a second
         // student's work. Only a fresh boot can turn this PC into a spare.

@@ -441,7 +441,7 @@ async fn overview(State(live): State<Arc<Live>>, headers: HeaderMap) -> Response
         },
         "sitting": sitting,
         "archived": core.journal.archived.iter().rev().take(10).map(|a| json!({
-            "sitting_id": a.sitting_id, "name": a.name, "archived_at": a.archived_at,
+            "sitting_id": a.sitting_id, "name": a.name, "archived_at": a.archived_at, "lost":a.lost,
         })).collect::<Vec<_>>(),
     }))
 }
@@ -511,7 +511,8 @@ const NL = (navigator.language || "").toLowerCase().startsWith("nl");
 const T = NL ? {
  signin:"Aanmelden", signin_help:"Vraag ICT om een eenmalige code voor dit apparaat.", code:"Code", name:"Uw naam", signin_button:"Aanmelden",
  logout:"Afmelden", pc:"Pc", status:"Status", saved:"Laatst opgeslagen", ends:"Eindtijd", history:"Geschiedenis",
- admit:"Toelaten", admit_all:"Alle wachtende pc's toelaten", end_now:"Nu beëindigen", cancel:"Annuleren", release:"Pc's vrijgeven (naar Windows)",
+ lost:"Afgesloten na verlies van de Nest", missing:"Geen ontvangstbevestiging voor", ambiguous:"Controleer het IP-adres en de opstarttijd.",
+ admit:"Toelaten", admit_all:"Pc's met één wachtende start toelaten", end_now:"Nu beëindigen", cancel:"Annuleren", release:"Pc's vrijgeven (naar Windows)",
  retry:"Opnieuw versturen", move:"Verplaatsen naar", extend:"Verlengen", no_seat:"Afronden zonder pc", changed:"De toets is gewijzigd. De actie is niet uitgevoerd.", refresh_error:"Kan de Nest niet bereiken.",
  confirm_end:"De toets voor iedereen nu beëindigen?", confirm_cancel:"Deze toets annuleren? Pc's starten weer Windows.",
  confirm_release:"Alle pc's vrijgeven? Ze starten daarna Windows.", confirm_no_seat:"Inleveren zonder deze pc? Het laatste opgeslagen werk (of niets) wordt ingeleverd.",
@@ -524,7 +525,8 @@ const T = NL ? {
 } : {
  signin:"Sign in", signin_help:"Ask IT for a one-time code for this device.", code:"Code", name:"Your name", signin_button:"Sign in",
  logout:"Sign out", pc:"PC", status:"Status", saved:"Last saved", ends:"Ends", history:"History",
- admit:"Admit", admit_all:"Admit all waiting PCs", end_now:"End now", cancel:"Cancel", release:"Release PCs (to Windows)",
+ lost:"Closed after loss of Nest", missing:"No receipt confirmed for", ambiguous:"Check the IP address and boot time.",
+ admit:"Admit", admit_all:"Admit PCs with one waiting boot", end_now:"End now", cancel:"Cancel", release:"Release PCs (to Windows)",
  retry:"Send again", move:"Move to", extend:"Extend", no_seat:"Hand in without PC", changed:"The session changed. Your action was not applied.", refresh_error:"Cannot reach the Nest.",
  confirm_end:"End the exam for everyone now?", confirm_cancel:"Cancel this exam? PCs start Windows again.",
  confirm_release:"Release all PCs? They start Windows next.", confirm_no_seat:"Hand in without this PC? The last saved work (or nothing) is handed in.",
@@ -575,15 +577,18 @@ function seatRow(s, sitting) {
     st.append(el("div", {class:"muted"}, s.final.received_at ? T.received + " " + time(s.final.received_at) : (s.final.problem ? T.upload_problem + ": " + s.final.problem : "")));
   }
   const pending = s.sessions.filter((x) => !x.admitted);
-  if (pending.length) st.append(el("div", {class:"muted"}, T.new_start + (pending[pending.length - 1].peer ? " (" + pending[pending.length - 1].peer + ")" : "")));
+  if (pending.length) st.append(el("div", {class:"muted"}, T.new_start + " · " + pending.length));
+  if (pending.length > 1) st.append(el("div", {class:"problem"}, T.ambiguous));
   tr.append(st, el("td", {label:T.saved}, time(s.final ? s.final.saved_at : s.saved_at)), el("td", {label:T.ends}, time(s.ends_at)));
   const buttons = el("td");
   const open = ["prepared", "waiting", "running", "collecting"].includes(sitting.phase);
-  if (pending.length && (open || sitting.phase === "complete")) buttons.append(button(T.admit, () => {
-    const takeover = s.sessions.some((x) => x.admitted);
-    const send = pc_off => act(sitting.id, {type:"admit", mac:s.mac, session:pending[pending.length - 1].id, pc_off});
-    if (takeover) handover(T.admit + " " + s.label, s, send); else send(false);
-  }));
+  if (open || sitting.phase === "complete") for (const boot of pending) {
+    const title = [T.admit, boot.peer, time(boot.joined_at)].filter(Boolean).join(" · ");
+    buttons.append(button(title, () => {
+      const send = pc_off => act(sitting.id, {type:"admit", mac:s.mac, session:boot.id, pc_off});
+      if (s.sessions.some(x => x.admitted)) handover(s.label + " · " + title, s, send); else send(false);
+    }));
+  }
   if (s.attempt_id && !s.final && open) {
     for (const to of sitting.seats.filter(x => !x.attempt_id && !x.retired && x.sessions.some(y => y.admitted))) {
       buttons.append(button(T.move + " " + to.label, () => handover(s.label + " → " + to.label, s,
@@ -603,6 +608,9 @@ function render() {
   $("me").textContent = view.me;
   const problems = $("problems"); problems.replaceChildren();
   for (const p of view.nest.problems) problems.append(el("p", {class:"problem"}, p));
+  for (const a of view.archived || []) {
+    if (a.lost) problems.append(el("p", {class:"problem"}, a.name + " · " + T.lost + (a.lost.length ? " · " + T.missing + " " + a.lost.join(", ") : "")));
+  }
   const box = $("sitting"); box.replaceChildren();
   const tbody = $("seats").querySelector("tbody"); tbody.replaceChildren();
   const history = $("history"); history.replaceChildren();
@@ -614,7 +622,7 @@ function render() {
   if (s.waiting_for_manage) box.append(el("p", {class:"muted"}, T.waiting_manage));
   const bar = el("div");
   if (["prepared", "waiting", "running", "collecting"].includes(s.phase)
-      && s.seats.some(x => x.sessions.length && !x.sessions.some(y => y.admitted))) {
+      && s.seats.some(x => x.sessions.length === 1 && !x.sessions[0].admitted)) {
     bar.append(button(T.admit_all, () => act(s.id, {type:"admit_all"})));
   }
   if (s.can.end_now) bar.append(button(T.end_now, () => { if (confirm(T.confirm_end)) act(s.id, {type:"end_now"}); }, "danger"));
