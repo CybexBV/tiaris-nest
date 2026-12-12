@@ -129,8 +129,7 @@ fn take_plans(core: &mut Core, list: PlanList, organization_id: &str, now: DateT
     let mut plans: Vec<Plan> = Vec::new();
     for value in list.plans {
         match Plan::parse(value, organization_id) {
-            Ok(plan) if plan.ends_at > now => plans.push(plan),
-            Ok(_) => {}
+            Ok(plan) => plans.push(plan),
             Err(error) => {
                 warn!(error = %error, "Tiaris Live refused a plan");
                 core.manage_problem = Some(format!("a plan from Tiaris was refused: {error:#}"));
@@ -140,7 +139,19 @@ fn take_plans(core: &mut Core, list: PlanList, organization_id: &str, now: DateT
     plans.sort_by_key(|plan| plan.starts_at);
     for plan in plans {
         let id = plan.sitting_id;
+        let expired = plan.ends_at <= now;
         if core.journal.accept(plan, now) {
+            // The WAN may have failed between arming and first delivery. Manage
+            // keeps the mandate until we explicitly return it. Only a *new*
+            // plan can expire here. A held sitting must collect every final.
+            if expired {
+                core.journal
+                    .active
+                    .as_mut()
+                    .expect("newly accepted plan")
+                    .cancelled_at = Some(now);
+                info!(sitting = %id, "Tiaris Live first received the plan after its end");
+            }
             if let Err(error) = core.persist() {
                 warn!(error = %error, "Live plan could not be recorded");
                 core.journal.active = None;
@@ -334,6 +345,44 @@ mod tests {
 
     fn list(plans: Vec<serde_json::Value>) -> PlanList {
         serde_json::from_value(json!({ "version": 1, "plans": plans })).unwrap()
+    }
+
+    #[test]
+    fn first_delivery_after_the_end_returns_the_mandate_without_booting() {
+        let dir = std::env::temp_dir().join(format!("live-expired-{}", Uuid::new_v4()));
+        let mut core = Core {
+            store: Some(std::sync::Arc::new(crate::live::Store::open(&dir).unwrap())),
+            journal: Journal::new(),
+            ..Core::default()
+        };
+        let plan = plan_value(30);
+        let end = Plan::parse(plan.clone(), ORG).unwrap().ends_at;
+        take_plans(&mut core, list(vec![plan.clone()]), ORG, end);
+        let persisted = core
+            .store
+            .as_ref()
+            .unwrap()
+            .load_journal::<Journal>()
+            .unwrap();
+        let held = persisted.active.unwrap();
+        assert!(!held.boots_live(end));
+        let report = held.report(false, None, None, &Default::default(), end);
+        assert_eq!(report.phase, "cancelled");
+        assert!(report.seats.iter().all(|seat| seat.saved_at.is_none()));
+
+        // Reconnecting after the deadline means collection when the same
+        // sitting was actually held before the outage.
+        core.journal = Journal::new();
+        take_plans(
+            &mut core,
+            list(vec![plan.clone()]),
+            ORG,
+            end - chrono::Duration::minutes(10),
+        );
+        take_plans(&mut core, list(vec![plan]), ORG, end);
+        let held = core.journal.active.as_ref().unwrap();
+        assert_eq!(held.phase(end), crate::live::custody::Phase::Collecting);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
