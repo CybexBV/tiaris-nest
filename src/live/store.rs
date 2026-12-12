@@ -9,7 +9,10 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -21,6 +24,7 @@ use serde::{Serialize, de::DeserializeOwned};
 const MAGIC: &[u8; 4] = b"TLB1";
 const KEY_FILE: &str = "custody.key";
 const JOURNAL: &str = "journal.json";
+const INITIALIZED: &str = "journal.initialized";
 const BLOBS: &str = "blobs";
 const ARCHIVE: &str = "archive";
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
@@ -28,6 +32,7 @@ const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 pub struct Store {
     dir: PathBuf,
     key: LessSafeKey,
+    key_digest: String,
 }
 
 impl Store {
@@ -36,10 +41,29 @@ impl Store {
         for path in [dir.to_path_buf(), dir.join(BLOBS), dir.join(ARCHIVE)] {
             create_private_dir(&path)?;
         }
+        // The daemon and the staff-code command can both be first to open
+        // this directory. They must never generate two different keys.
+        let lock = File::open(dir)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("lock Live custody");
+        }
+        let marker = dir.join(INITIALIZED);
+        let initialized = marker.try_exists()?;
+        let journal = dir.join(JOURNAL).try_exists()?;
+        ensure!(
+            !initialized || journal,
+            "the Live custody journal is missing"
+        );
         let key_path = dir.join(KEY_FILE);
         let key = match fs::read(&key_path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(
+                    !journal
+                        && fs::read_dir(dir.join(BLOBS))?.next().is_none()
+                        && fs::read_dir(dir.join(ARCHIVE))?.next().is_none(),
+                    "the Live custody key is missing"
+                );
                 let mut bytes = vec![0_u8; 32];
                 rand::rngs::OsRng.fill_bytes(&mut bytes);
                 write_atomic(&key_path, &bytes)?;
@@ -48,12 +72,20 @@ impl Store {
             Err(error) => return Err(error).context("read the Live custody key"),
         };
         ensure!(key.len() == 32, "the Live custody key is damaged");
+        let key_digest = super::wire::sha256_hex(&key);
+        if initialized {
+            ensure!(
+                fs::read_to_string(marker)? == key_digest,
+                "the Live custody key changed"
+            );
+        }
         let key = LessSafeKey::new(
             UnboundKey::new(&AES_256_GCM, &key).map_err(|_| anyhow!("Live custody key"))?,
         );
         Ok(Self {
             dir: dir.to_path_buf(),
             key,
+            key_digest,
         })
     }
 
@@ -76,7 +108,13 @@ impl Store {
             bytes.len() as u64 <= MAX_JOURNAL_BYTES,
             "the Live journal grew too large"
         );
-        write_atomic(&self.dir.join(JOURNAL), &bytes)
+        write_atomic(&self.dir.join(JOURNAL), &bytes)?;
+        // A missing file is a fresh start only before the very first commit.
+        let marker = self.dir.join(INITIALIZED);
+        if !marker.try_exists()? {
+            write_atomic(&marker, self.key_digest.as_bytes())?;
+        }
+        Ok(())
     }
 
     /// Writes one encrypted copy; `aad` binds it to its place in the journal.
@@ -247,6 +285,24 @@ fn sync_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_custody_is_not_mistaken_for_a_new_room() {
+        let dir = std::env::temp_dir().join(format!("live-lost-{}", uuid::Uuid::new_v4()));
+        Store::open(&dir).unwrap().save_journal(&vec![1]).unwrap();
+        let key = dir.join(KEY_FILE);
+        let original = fs::read(&key).unwrap();
+        fs::remove_file(&key).unwrap();
+        assert!(Store::open(&dir).is_err());
+        assert!(!key.exists());
+        fs::write(&key, [0; 32]).unwrap();
+        assert!(Store::open(&dir).is_err());
+        fs::write(key, original).unwrap();
+        assert!(Store::open(&dir).is_ok());
+        fs::remove_file(dir.join(JOURNAL)).unwrap();
+        assert!(Store::open(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn copies_decrypt_only_in_their_place_and_survive_reopening() {
