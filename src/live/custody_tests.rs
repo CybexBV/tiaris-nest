@@ -141,12 +141,39 @@ fn seats_see_candidate_data_only_after_admission() {
 }
 
 #[test]
+fn readiness_requires_contact_from_the_admitted_boot_including_the_spare() {
+    let (mut journal, start) = held();
+    let s = sitting(&mut journal);
+    let early = start - Duration::minutes(5);
+    for mac in [A1, A3] {
+        let (id, _) = join(s, mac, early);
+        let mut contacts = HashMap::from([(id, early)]);
+        let status = |s: &Sitting, seen: &HashMap<String, DateTime<Utc>>, at| {
+            s.report(false, None, None, seen, at)
+                .seats
+                .into_iter()
+                .find(|seat| seat.mac == mac)
+                .unwrap()
+                .status
+        };
+        assert_eq!(status(s, &contacts, early), "waiting");
+        admit(s, mac, early);
+        assert_eq!(status(s, &contacts, early), "ready");
+        let (other, _) = join(s, mac, start);
+        contacts.insert(other, start);
+        assert_eq!(status(s, &contacts, start), "offline");
+    }
+}
+
+#[test]
 fn a_moved_attempt_waits_for_the_old_writer() {
     let (mut journal, start) = held();
     let s = sitting(&mut journal);
     let (old, _) = join(s, A1, start);
     admit(s, A1, start);
     let (spare, _) = join(s, A3, start);
+    admit(s, A3, start);
+    let (pending, _) = join(s, A3, start);
     let t = start + Duration::minutes(5);
     let first = meta(att1(), 1, 1, false, b"draft");
     save(s, &old, &first, t).unwrap();
@@ -159,6 +186,7 @@ fn a_moved_attempt_waits_for_the_old_writer() {
     };
     act(s, to_spare, &contacts, t + Duration::seconds(10)).unwrap();
 
+    assert_eq!(s.seat_state(&pending, t).unwrap().attempt_id, None);
     // The old PC learns at once that it no longer writes; its saves are stale.
     let left = s.seat_state(&old, t + Duration::seconds(11)).unwrap();
     assert_eq!((left.attempt_id, left.generation), (None, 0));

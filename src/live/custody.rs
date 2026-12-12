@@ -602,6 +602,12 @@ impl Sitting {
             .find(|s| s.mac == mac && s.revoked_at.is_none())
     }
 
+    fn admitted_session(&self, mac: &str) -> Option<&SeatSession> {
+        self.sessions
+            .iter()
+            .find(|s| s.mac == mac && s.revoked_at.is_none() && s.admitted_at.is_some())
+    }
+
     /// Answers for the unrevoked sessions when this sitting is archived.
     fn farewells(&self, until: DateTime<Utc>) -> Vec<Farewell> {
         self.sessions
@@ -985,9 +991,8 @@ impl Sitting {
                     .seats
                     .iter()
                     .filter(|seat| {
-                        !self.sessions.iter().any(|s| {
-                            s.mac == seat.mac && s.revoked_at.is_none() && s.admitted_at.is_some()
-                        }) && self.latest_session(&seat.mac).is_some()
+                        self.admitted_session(&seat.mac).is_none()
+                            && self.latest_session(&seat.mac).is_some()
                     })
                     .map(|seat| seat.mac.clone())
                     .collect();
@@ -1211,12 +1216,9 @@ impl Sitting {
         self.seats[from_index].retired = true;
         self.seats[to].attempt_id = Some(attempt_id);
         self.seats[to].retired = false;
-        // Staff chose the PC they see: its newest session writes. A PC that
-        // has not started yet needs an admission when it joins.
-        let new_writer = self.latest_session(to_mac).map(|s| s.id.clone());
-        if let Some(id) = &new_writer {
-            self.take_seat(to_mac, id, now);
-        }
+        // A move chooses the PC, never a pending boot. A new boot of the
+        // spare must be admitted separately, even if it joined more recently.
+        let new_writer = self.admitted_session(to_mac).map(|s| s.id.clone());
         let attempt = &mut self.attempts[index];
         let old = std::mem::replace(&mut attempt.writer_session, new_writer);
         attempt.generation += 1;
@@ -1247,7 +1249,8 @@ impl Sitting {
             .map(|seat| {
                 let attempt = seat.attempt_id.and_then(|id| self.attempt(id));
                 let writer = attempt.and_then(|a| a.writer_session.as_deref());
-                let watched = writer.or(self.latest_session(&seat.mac).map(|s| s.id.as_str()));
+                let watched =
+                    writer.or_else(|| self.admitted_session(&seat.mac).map(|s| s.id.as_str()));
                 let online = watched
                     .and_then(|id| contacts.get(id))
                     .is_some_and(|last| now - *last <= Duration::seconds(ONLINE_SECONDS));
@@ -1257,7 +1260,7 @@ impl Sitting {
                         let latest = latest_saved(attempt);
                         let status = if attempt.final_.is_some() {
                             "final"
-                        } else if joined && !online {
+                        } else if watched.is_some() && !online {
                             "offline"
                         } else if attempt.checkpoint.is_some() {
                             "saved"
@@ -1281,7 +1284,15 @@ impl Sitting {
                         mac: seat.mac.clone(),
                         attempt_id: None,
                         generation: 0,
-                        status: if seat.retired { "offline" } else { "spare" },
+                        status: if seat.retired || (watched.is_some() && !online) {
+                            "offline"
+                        } else if online {
+                            "ready"
+                        } else if joined {
+                            "waiting"
+                        } else {
+                            "spare"
+                        },
                         saved_at: None,
                         ends_at: None,
                     },
