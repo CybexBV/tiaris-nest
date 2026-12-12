@@ -11,8 +11,24 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 import live_image
+
+
+def command_line(template, digest, live_origin, image_origin):
+    for origin, scheme in ((live_origin, "https"), (image_origin, "http")):
+        if not re.fullmatch(scheme + r"://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?", origin):
+            raise ValueError("invalid Live origin")
+        parsed = urlsplit(origin)
+        if parsed.port == 0 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                                   for label in parsed.hostname.split(".")):
+            raise ValueError("invalid Live host or port")
+    image = f"{image_origin}/live/v1/image/{digest}/live.squashfs"
+    command = template.replace("{live_url}", image) + " tiaris.live_origin=" + live_origin
+    if not command.isascii() or not command.isprintable() or len(command) > 2047:
+        raise ValueError("invalid kernel command line")
+    return command
 
 
 def build(args):
@@ -27,11 +43,8 @@ def build(args):
         record, _ = live_image.authenticated_record(source / live_image.MANIFEST,
                                                      args.trusted_public_key)
         template = live_image.build_details(source, record)["kernel_cmdline_template"]
-        if not re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/[a-zA-Z0-9._/-]+", args.live_url):
-            raise ValueError("invalid Live URL")
-        command = template.replace("{live_url}", args.live_url)
-        if not command or not command.isascii() or not command.isprintable() or len(command) > 2047:
-            raise ValueError("invalid kernel command line")
+        command = command_line(template, record["components"]["live.squashfs"]["sha256"],
+                               args.live_origin, args.image_origin)
         subprocess.run([
             "ukify", "build", "--config=/dev/null", "--no-sign-kernel",
             "--stub", os.environ["UKIFY_STUB"], "--linux", source / "bzImage",
@@ -62,7 +75,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "manifest", "efi-key", "efi-certificate", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--live-url", required=True)
+    parser.add_argument("--live-origin", required=True)
+    parser.add_argument("--image-origin", required=True)
     parser.add_argument("--trusted-public-key", required=True)
     try:
         build(parser.parse_args())

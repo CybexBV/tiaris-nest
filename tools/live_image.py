@@ -65,12 +65,18 @@ def check_revisions(revision, pin):
                 "expected full lowercase Git revisions")
 
 
+def components_for(source):
+    if os.path.lexists(source / "live.efi"):
+        return {**LIMITS, "live.efi": 512 * MIB}
+    return LIMITS
+
+
 def identity(source, revision, pin):
     check_revisions(revision, pin)
     return {
         "schema": SCHEMA, "architecture": "x86_64-linux",
         "manage_revision": revision, "nixpkgs_revision": pin,
-        "components": {name: component(source / name, limit) for name, limit in LIMITS.items()},
+        "components": {name: component(source / name, limit) for name, limit in components_for(source).items()},
     }
 
 
@@ -88,10 +94,11 @@ def build_details(source, record):
             and build.get("manage_source_revision") == record["manage_revision"]
             and build.get("nixpkgs_revision") == record["nixpkgs_revision"],
             "Live build has incompatible provenance")
-    require(build.get("components") == {k: v for k, v in expected.items() if k != "manifest.json"},
+    require(build.get("components") == {k: v for k, v in expected.items() if k in ("bzImage", "initrd", "live.squashfs")},
             "Live components differ from build record")
     template = build.get("kernel_cmdline_template")
     require(isinstance(template, str) and template.isascii() and template.isprintable()
+            and "tiaris.live_origin=" not in template and template.count("tiaris.live_url=") == 1
             and template.count("{live_url}") == 1 and "tiaris.live_url={live_url}" in template.split(),
             "Invalid Live command template")
     trust = build.get("trust")
@@ -147,7 +154,7 @@ def verify(source, manifest, trusted_key, target=None):
     temporary = Path(tempfile.mkdtemp(prefix=".live-", dir=target.parent))
     try:
         components = {}
-        for name, limit in LIMITS.items():
+        for name, limit in components_for(source).items():
             with (temporary / name).open("xb") as out:
                 components[name] = component(source / name, limit, out)
                 os.fchmod(out.fileno(), 0o444)
@@ -168,6 +175,40 @@ def verify(source, manifest, trusted_key, target=None):
             shutil.rmtree(temporary)
 
 
+def install(source, manifest, trusted_key, root):
+    """Select a complete, authenticated image. Never modify a pinned image."""
+    _, raw = authenticated_record(manifest, trusted_key)
+    image_id = hashlib.sha256(raw).hexdigest()
+    for path in (root, root / "images"):
+        if not os.path.lexists(path):
+            path.mkdir(mode=0o755)
+            path.chmod(0o755)
+        info = path.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o022, "unsafe Live store directory")
+    target = root / "images" / image_id
+    if not os.path.lexists(target):
+        verify(source, manifest, trusted_key, target)
+    else:
+        info = target.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o022, "unsafe Live image directory")
+        verify(target, target / MANIFEST, trusted_key)
+    require(component(target / MANIFEST, 16384)["sha256"] == image_id,
+            "Live manifest changed during installation")
+    fd, filename = tempfile.mkstemp(prefix=".current-", dir=root)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write((image_id + "\n").encode())
+            os.fchmod(stream.fileno(), 0o444)
+            sync(stream)
+        os.replace(filename, root / "current")
+        sync_directory(root)
+    finally:
+        Path(filename).unlink(missing_ok=True)
+    return image_id
+
+
 def sync(out):
     out.flush()
     os.fsync(out.fileno())
@@ -184,7 +225,7 @@ def sync_directory(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("sign", "verify", "stage"):
+    for action in ("sign", "verify", "stage", "install"):
         cmd = commands.add_parser(action)
         cmd.add_argument("--source", type=Path, required=True)
         cmd.add_argument("--manifest", type=Path, required=True)
@@ -194,7 +235,7 @@ def main():
             cmd.add_argument("--private-key", type=Path, required=True)
         else:
             cmd.add_argument("--trusted-public-key", required=True)
-        if action == "stage":
+        if action in ("stage", "install"):
             cmd.add_argument("--target", type=Path, required=True)
     args = parser.parse_args()
     if args.action == "sign":
@@ -202,6 +243,8 @@ def main():
         with args.manifest.open("xb") as output:
             output.write(raw)
             sync(output)
+    elif args.action == "install":
+        print(install(args.source, args.manifest, args.trusted_public_key, args.target))
     else:
         verify(args.source, args.manifest, args.trusted_public_key, getattr(args, "target", None))
 

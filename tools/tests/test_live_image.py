@@ -6,11 +6,15 @@ from pathlib import Path
 import runpy
 import subprocess
 import tempfile
+import sys
+from unittest.mock import patch
 import unittest
 
 
 tool = runpy.run_path(str(Path(__file__).resolve().parents[1] / "live_image.py"))
 release = tool["release"]
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    efi = runpy.run_path(str(Path(__file__).resolve().parents[1] / "live_efi.py"))
 
 
 class LiveImageTest(unittest.TestCase):
@@ -55,6 +59,26 @@ class LiveImageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             tool["verify"](self.image, self.manifest, self.public, self.target)
 
+    def test_install_keeps_prior_pointer_on_corrupt_replacement(self):
+        def install():
+            return tool["install"](self.image, self.manifest, self.public, self.target)
+        original = install()
+        self.assertEqual(original, install())
+        pointer = self.target / "current"
+        self.assertEqual(pointer.read_text(), original + "\n")
+        efi = self.image / "live.efi"
+        efi.write_bytes(b"approved")
+        self.manifest.write_bytes(tool["sign"](self.image, "a" * 40, "b" * 40, self.key))
+        efi.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            install()
+        self.assertEqual(pointer.read_text(), original + "\n")
+        efi.write_bytes(b"approved")
+        updated = install()
+        self.assertNotEqual(updated, original)
+        self.assertEqual(pointer.read_text(), updated + "\n")
+        self.assertTrue((self.target / "images" / original / "bzImage").exists())
+
     def test_changed_stream_leaves_no_partial_image(self):
         for name in tool["LIMITS"]:
             with self.subTest(component=name):
@@ -78,6 +102,32 @@ class LiveImageTest(unittest.TestCase):
             tool["verify"](self.image, self.manifest, self.public, self.target)
         self.assertFalse(self.target.exists())
 
+    def test_efi_cannot_be_added_removed_or_replaced_after_signing(self):
+        path = self.image / "live.efi"
+        path.write_bytes(b"school signed")
+        with self.assertRaises(ValueError):
+            tool["verify"](self.image, self.manifest, self.public, self.target)
+        self.manifest.write_bytes(tool["sign"](self.image, "a" * 40, "b" * 40, self.key))
+        tool["verify"](self.image, self.manifest, self.public, self.target)
+        installed = self.target / path.name
+        self.assertEqual(installed.read_bytes(), path.read_bytes())
+        path.write_bytes(b"unapproved")
+        with self.assertRaises(ValueError):
+            tool["verify"](self.image, self.manifest, self.public)
+        path.unlink()
+        with self.assertRaises(ValueError):
+            tool["verify"](self.image, self.manifest, self.public)
+
+    def test_efi_boot_uses_stable_root_digest_and_private_https_origin(self):
+        def command(origin):
+            return efi["command_line"]("tiaris.live_url={live_url}", "a" * 64, origin,
+                                       "http://nest.test")
+        valid = command("https://nest.test:8443")
+        self.assertIn("/" + "a" * 64 + "/live.squashfs", valid)
+        for origin in ("http://nest.test", "https://guest@nest.test", "https://nest.test?",
+                       "https://nest.test:65536", "https://nest.test/extra", "https://nest.test x"):
+            with self.subTest(origin=origin), self.assertRaises(ValueError):
+                command(origin)
 
     def test_build_without_a_trust_anchor_cannot_be_signed(self):
         path = self.image / "manifest.json"
