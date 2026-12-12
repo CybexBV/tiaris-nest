@@ -23,7 +23,8 @@ release = runpy.run_path(str(Path(__file__).with_name("nest-release.py")))
 DOMAIN = b"TIARIS-LIVE-IMAGE-V1\n"
 SCHEMA = "tiaris.live.image.v1"
 MIB = 1024 * 1024
-LIMITS = {"bzImage": 64 * MIB, "initrd": 256 * MIB, "live.squashfs": 8 * 1024 * MIB}
+LIMITS = {"bzImage": 64 * MIB, "initrd": 256 * MIB, "live.squashfs": 8 * 1024 * MIB,
+          "manifest.json": 65536}
 MANIFEST = "live-manifest.json"
 
 
@@ -73,8 +74,37 @@ def identity(source, revision, pin):
     }
 
 
+def build_details(source, record):
+    """The build record controls the boot command and the allowed Nest roots."""
+    with os.fdopen(release["_open_regular"](source / "manifest.json", "build record"), "rb") as f:
+        data = f.read(65537)
+    expected = record["components"]
+    require(hashlib.sha256(data).hexdigest() == expected["manifest.json"]["sha256"],
+            "Live build record changed")
+    build = json.loads(data)
+    require(isinstance(build, dict) and build.get("schema") == "tiaris.live.image-manifest.v1"
+            and build.get("architecture") == record["architecture"]
+            and build.get("live_protocol") == 1 and build.get("format") == "live-squashfs-v1"
+            and build.get("manage_source_revision") == record["manage_revision"]
+            and build.get("nixpkgs_revision") == record["nixpkgs_revision"],
+            "Live build has incompatible provenance")
+    require(build.get("components") == {k: v for k, v in expected.items() if k != "manifest.json"},
+            "Live components differ from build record")
+    template = build.get("kernel_cmdline_template")
+    require(isinstance(template, str) and template.isascii() and template.isprintable()
+            and template.count("{live_url}") == 1 and "tiaris.live_url={live_url}" in template.split(),
+            "Invalid Live command template")
+    trust = build.get("trust")
+    anchors = trust.get("anchors_sha256") if isinstance(trust, dict) else None
+    require(isinstance(anchors, list) and anchors
+            and all(isinstance(a, str) and re.fullmatch("[0-9a-f]{64}", a) for a in anchors),
+            "No valid Live trust anchors in the build")
+    return build
+
+
 def sign(source, revision, pin, private_key):
     record = identity(source, revision, pin)
+    build_details(source, record)
     fd = release["_open_regular"](private_key, "signing key", private=True)
     try:
         before = release["_private_key_identity"](fd)
@@ -109,6 +139,7 @@ def verify(source, manifest, trusted_key, target=None):
     record, raw = authenticated_record(manifest, trusted_key)
     if target is None:
         actual = identity(source, record["manage_revision"], record["nixpkgs_revision"])
+        build_details(source, record)
         require(encode(actual) == encode(record), "Live image differs from signed identity")
         return
     require(not os.path.lexists(target), "use a new Live image directory")
@@ -123,6 +154,7 @@ def verify(source, manifest, trusted_key, target=None):
                 sync(out)
         require(encode(components) == encode(record["components"]),
                 "Live image differs from signed identity")
+        build_details(temporary, record)
         with (temporary / MANIFEST).open("xb") as out:
             out.write(raw)
             os.fchmod(out.fileno(), 0o444)

@@ -22,6 +22,16 @@ class LiveImageTest(unittest.TestCase):
         self.image.mkdir()
         for name in tool["LIMITS"]:
             (self.image / name).write_bytes(name.encode() * 64)
+        metadata = {
+            "schema": "tiaris.live.image-manifest.v1", "architecture": "x86_64-linux",
+            "format": "live-squashfs-v1", "live_protocol": 1,
+            "manage_source_revision": "a" * 40, "nixpkgs_revision": "b" * 40,
+            "kernel_cmdline_template": "quiet tiaris.live_url={live_url}",
+            "trust": {"anchors_sha256": ["e" * 64]},
+            "components": {name: tool["component"](self.image / name, limit)
+                           for name, limit in tool["LIMITS"].items() if name != "manifest.json"},
+        }
+        (self.image / "manifest.json").write_bytes(tool["encode"](metadata))
         self.key = self.root / "private"
         self.public = self.make_key(self.key)
         self.manifest = self.root / "manifest"
@@ -67,3 +77,12 @@ class LiveImageTest(unittest.TestCase):
         with self.assertRaises(release["ReleaseError"]):
             tool["verify"](self.image, self.manifest, self.public, self.target)
         self.assertFalse(self.target.exists())
+
+
+    def test_build_without_a_trust_anchor_cannot_be_signed(self):
+        path = self.image / "manifest.json"
+        record = json.loads(path.read_bytes())
+        record["trust"]["anchors_sha256"] = []
+        path.write_bytes(tool["encode"](record))
+        with self.assertRaises(ValueError):
+            tool["sign"](self.image, "a" * 40, "b" * 40, self.key)
