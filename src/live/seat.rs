@@ -579,28 +579,32 @@ mod tests {
         assert_eq!(view["sitting"]["phase"], "prepared");
         assert_eq!(view["sitting"]["seats"].as_array().unwrap().len(), 3);
 
-        let cancel = Request::post("/live/staff/v1/action")
-            .header("content-type", "application/json")
-            .header("x-tiaris-live", "1")
-            .header(header::COOKIE, &session)
-            .header(header::ORIGIN, "https://evil.example")
-            .body(Body::from(
-                json!({"id": "c1", "type": "cancel"}).to_string(),
-            ))
-            .unwrap();
+        let cancel = |sitting_id: &serde_json::Value, foreign: bool| {
+            let mut request = Request::post("/live/staff/v1/action")
+                .header("content-type", "application/json")
+                .header("x-tiaris-live", "1")
+                .header(header::COOKIE, &session);
+            if foreign {
+                request = request.header(header::ORIGIN, "https://evil.example");
+            }
+            request
+                .body(Body::from(
+                    json!({"sitting_id": sitting_id, "id": "c1", "type": "cancel"}).to_string(),
+                ))
+                .unwrap()
+        };
+        let current = &view["sitting"]["id"];
         assert_eq!(
-            send(&app, cancel).await.0,
+            send(&app, cancel(current, true)).await.0,
             StatusCode::FORBIDDEN,
             "another origin"
         );
-        let cancel = Request::post("/live/staff/v1/action")
-            .header("content-type", "application/json")
-            .header("x-tiaris-live", "1")
-            .header(header::COOKIE, &session)
-            .body(Body::from(
-                json!({"id": "c1", "type": "cancel"}).to_string(),
-            ))
-            .unwrap();
+        assert_eq!(
+            send(&app, cancel(&json!(uuid::Uuid::nil()), false)).await.0,
+            StatusCode::CONFLICT,
+            "an older sitting still on screen cannot cancel the current sitting"
+        );
+        let cancel = cancel(current, false);
         let (status, _, applied) = send(&app, cancel).await;
         assert_eq!(
             (status, applied["applied"].clone()),

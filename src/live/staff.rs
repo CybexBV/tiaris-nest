@@ -276,10 +276,19 @@ async fn logout(State(live): State<Arc<Live>>, headers: HeaderMap) -> Response {
     response
 }
 
+// Room-wide commands like End now carry no attempt ID. Bind them to the
+// sitting on screen even when a staff page has been disconnected for hours.
+#[derive(Deserialize)]
+struct StaffCommand {
+    sitting_id: uuid::Uuid,
+    #[serde(flatten)]
+    action: StaffAction,
+}
+
 async fn action(
     State(live): State<Arc<Live>>,
     headers: HeaderMap,
-    Json(action): Json<StaffAction>,
+    Json(StaffCommand { sitting_id, action }): Json<StaffCommand>,
 ) -> Response {
     if !same_page(&live, &headers) {
         return error(StatusCode::FORBIDDEN, "forbidden");
@@ -300,6 +309,9 @@ async fn action(
     let Some(sitting) = core.journal.active.as_mut() else {
         return refusal(Refusal::NotFound);
     };
+    if sitting.sitting_id() != sitting_id {
+        return error(StatusCode::CONFLICT, "sitting_changed");
+    }
     let before = sitting.clone();
     match sitting.staff_action(&action, &by, &contacts, now) {
         Ok(applied) => match core.persist() {
@@ -483,7 +495,13 @@ th{font-size:13px;color:var(--muted);font-weight:600}.muted{color:var(--muted);f
 .st{font-weight:600}.st-final,.st-running{color:var(--ok)}.st-offline{color:var(--bad)}.st-waiting,.st-ready{color:var(--warn)}
 .problem{color:var(--bad);margin:0 0 6px}.phase{display:inline-block;padding:2px 8px;border-radius:10px;border:1px solid var(--line);margin-left:8px;font-size:13px}
 #message{min-height:1.5em;color:var(--muted)}
-@media (max-width:700px){th:nth-child(3),td:nth-child(3){display:none}}
+@media (max-width:700px){
+header{flex-wrap:wrap}main,section{padding:10px}#me,h2,td,.problem{overflow-wrap:anywhere}
+table,tbody{display:block}thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-top:1px solid var(--line);padding:10px 0}
+td{border:0;padding:4px}td:last-child{grid-column:1/-1}
+td[data-label]::before{content:attr(data-label);display:block;font-size:13px;color:var(--muted)}
+}
 "#;
 
 const SCRIPT: &str = r#""use strict";
@@ -492,7 +510,7 @@ const T = NL ? {
  signin:"Aanmelden", signin_help:"Vraag ICT om een eenmalige code voor dit apparaat.", code:"Code", name:"Uw naam", signin_button:"Aanmelden",
  logout:"Afmelden", pc:"Pc", status:"Status", saved:"Laatst opgeslagen", ends:"Eindtijd", history:"Geschiedenis",
  admit:"Toelaten", admit_all:"Alle wachtende pc's toelaten", end_now:"Nu beëindigen", cancel:"Annuleren", release:"Pc's vrijgeven (naar Windows)",
- retry:"Opnieuw versturen", move:"Verplaatsen naar…", extend:"Verlengen", no_seat:"Afronden zonder pc", refresh_error:"Kan de Nest niet bereiken.",
+ retry:"Opnieuw versturen", move:"Verplaatsen naar…", extend:"Verlengen", no_seat:"Afronden zonder pc", changed:"De toets is gewijzigd. De actie is niet uitgevoerd.", refresh_error:"Kan de Nest niet bereiken.",
  confirm_end:"De toets voor iedereen nu beëindigen?", confirm_cancel:"Deze toets annuleren? Pc's starten weer Windows.",
  confirm_release:"Alle pc's vrijgeven? Ze starten daarna Windows.", confirm_no_seat:"Inleveren zonder deze pc? Het laatste opgeslagen werk (of niets) wordt ingeleverd.",
  ask_move:"Naar welke pc (label)?", ask_off:"Is de oude pc uitgeschakeld? OK = ja (direct verder), Annuleren = nee (75 s wachten).",
@@ -504,7 +522,7 @@ const T = NL ? {
  signin:"Sign in", signin_help:"Ask IT for a one-time code for this device.", code:"Code", name:"Your name", signin_button:"Sign in",
  logout:"Sign out", pc:"PC", status:"Status", saved:"Last saved", ends:"Ends", history:"History",
  admit:"Admit", admit_all:"Admit all waiting PCs", end_now:"End now", cancel:"Cancel", release:"Release PCs (to Windows)",
- retry:"Send again", move:"Move to…", extend:"Extend", no_seat:"Hand in without PC", refresh_error:"Cannot reach the Nest.",
+ retry:"Send again", move:"Move to…", extend:"Extend", no_seat:"Hand in without PC", changed:"The session changed. Your action was not applied.", refresh_error:"Cannot reach the Nest.",
  confirm_end:"End the exam for everyone now?", confirm_cancel:"Cancel this exam? PCs start Windows again.",
  confirm_release:"Release all PCs? They start Windows next.", confirm_no_seat:"Hand in without this PC? The last saved work (or nothing) is handed in.",
  ask_move:"To which PC (label)?", ask_off:"Is the old PC switched off? OK = yes (continue at once), Cancel = no (wait 75 s).",
@@ -526,9 +544,9 @@ async function call(method, path, body) {
   return {status: r.status, data};
 }
 function say(text) { $("message").textContent = text || ""; }
-async function act(kind) {
-  const r = await call("POST", "/live/staff/v1/action", Object.assign({id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()}, kind));
-  say(r.status === 200 ? "" : (r.data.error_code || String(r.status)));
+async function act(sitting_id, kind) {
+  const r = await call("POST", "/live/staff/v1/action", Object.assign({sitting_id, id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()}, kind));
+  say(r.status === 200 ? "" : r.data.error_code === "sitting_changed" ? T.changed : (r.data.error_code || String(r.status)));
   refresh();
 }
 function seatRow(s, sitting) {
@@ -542,24 +560,24 @@ function seatRow(s, sitting) {
   }
   const pending = s.sessions.filter((x) => !x.admitted);
   if (pending.length) st.append(el("div", {class:"muted"}, T.new_start + (pending[pending.length - 1].peer ? " (" + pending[pending.length - 1].peer + ")" : "")));
-  tr.append(st, el("td", {}, time(s.final ? s.final.saved_at : s.saved_at)), el("td", {}, time(s.ends_at)));
+  tr.append(st, el("td", {label:T.saved}, time(s.final ? s.final.saved_at : s.saved_at)), el("td", {label:T.ends}, time(s.ends_at)));
   const buttons = el("td");
   const open = ["prepared", "waiting", "running", "collecting"].includes(sitting.phase);
   if (pending.length && (open || sitting.phase === "complete")) buttons.append(button(T.admit, () => {
     const takeover = s.sessions.some((x) => x.admitted);
-    act({type:"admit", mac:s.mac, session: pending[pending.length - 1].id, pc_off: takeover ? confirm(T.ask_off) : false});
+    act(sitting.id, {type:"admit", mac:s.mac, session: pending[pending.length - 1].id, pc_off: takeover ? confirm(T.ask_off) : false});
   }));
   if (s.attempt_id && !s.final && open) {
     buttons.append(button(T.move, () => {
       const label = prompt(T.ask_move); if (!label) return;
       const to = sitting.seats.find((x) => x.label.toLowerCase() === label.trim().toLowerCase());
       if (!to) { say(label + "?"); return; }
-      act({type:"move", attempt_id:s.attempt_id, to_mac:to.mac, pc_off: confirm(T.ask_off)});
+      act(sitting.id, {type:"move", attempt_id:s.attempt_id, to_mac:to.mac, pc_off: confirm(T.ask_off)});
     }));
     if (!sitting.ended_at) buttons.append(button(T.extend, () => {
-      const m = parseInt(prompt(T.ask_minutes, "10"), 10); if (m) act({type:"extend", attempt_id:s.attempt_id, minutes:m});
+      const m = parseInt(prompt(T.ask_minutes, "10"), 10); if (m) act(sitting.id, {type:"extend", attempt_id:s.attempt_id, minutes:m});
     }));
-    if (sitting.phase === "collecting" || (s.ends_at && new Date(s.ends_at) <= new Date(view.now))) buttons.append(button(T.no_seat, () => { if (confirm(T.confirm_no_seat)) act({type:"finalize_without_seat", attempt_id:s.attempt_id}); }, "danger"));
+    if (sitting.phase === "collecting" || (s.ends_at && new Date(s.ends_at) <= new Date(view.now))) buttons.append(button(T.no_seat, () => { if (confirm(T.confirm_no_seat)) act(sitting.id, {type:"finalize_without_seat", attempt_id:s.attempt_id}); }, "danger"));
   }
   tr.append(buttons);
   return tr;
@@ -580,11 +598,11 @@ function render() {
   box.append(el("p", {class:"muted"}, time(s.starts_at) + " – " + time(s.ends_at) + " · " + time(view.now)));
   if (s.waiting_for_manage) box.append(el("p", {class:"muted"}, T.waiting_manage));
   const bar = el("div");
-  bar.append(button(T.admit_all, () => act({type:"admit_all"})));
-  if (s.can.end_now) bar.append(button(T.end_now, () => { if (confirm(T.confirm_end)) act({type:"end_now"}); }, "danger"));
-  if (s.can.cancel) bar.append(button(T.cancel, () => { if (confirm(T.confirm_cancel)) act({type:"cancel"}); }, "danger"));
-  if (s.can.release) bar.append(button(T.release, () => { if (confirm(T.confirm_release)) act({type:"release"}); }, "primary"));
-  if (s.seats.some((x) => x.final && !x.final.received_at && x.final.problem)) bar.append(button(T.retry, () => act({type:"retry_uploads"})));
+  bar.append(button(T.admit_all, () => act(s.id, {type:"admit_all"})));
+  if (s.can.end_now) bar.append(button(T.end_now, () => { if (confirm(T.confirm_end)) act(s.id, {type:"end_now"}); }, "danger"));
+  if (s.can.cancel) bar.append(button(T.cancel, () => { if (confirm(T.confirm_cancel)) act(s.id, {type:"cancel"}); }, "danger"));
+  if (s.can.release) bar.append(button(T.release, () => { if (confirm(T.confirm_release)) act(s.id, {type:"release"}); }, "primary"));
+  if (s.seats.some((x) => x.final && !x.final.received_at && x.final.problem)) bar.append(button(T.retry, () => act(s.id, {type:"retry_uploads"})));
   box.append(bar);
   for (const seat of s.seats) tbody.append(seatRow(seat, s));
   for (const a of s.actions) history.append(el("li", {}, time(a.at) + " · " + a.by + " · " + a.summary));
