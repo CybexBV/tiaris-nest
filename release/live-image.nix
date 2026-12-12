@@ -11,6 +11,7 @@ let
 in
 assert builtins.elem source.repository names;
 assert builtins.match "[0-9a-f]{40}" source.revision != null;
+assert builtins.match "[0-9a-f]{40}" pin.revision != null;
 assert system == "x86_64-linux";
 assert builtins.stringLength pem <= 16384;
 assert builtins.match "-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?" pem != null;

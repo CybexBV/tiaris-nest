@@ -98,12 +98,19 @@ def build_details(source, record):
             "Live components differ from build record")
     template = build.get("kernel_cmdline_template")
     require(isinstance(template, str) and template.isascii() and template.isprintable()
-            and "tiaris.live_origin=" not in template and template.count("tiaris.live_url=") == 1
-            and template.count("{live_url}") == 1 and "tiaris.live_url={live_url}" in template.split(),
+            and len(template) <= 2048 and "tiaris.live_origin=" not in template
+            and template.count("tiaris.live_url=") == 1
+            and template.rstrip().endswith("tiaris.live_url={live_url}")
+            and template.split()[-1] == "tiaris.live_url={live_url}"
+            and not set("$\"'\\`;|&#{}").intersection(template.split("tiaris.live_url=")[0]),
             "Invalid Live command template")
+    if "context" in build:
+        context = build["context"]
+        require(isinstance(context, dict) and context.get("cpio_path") == "etc/tiaris-live/context.json",
+                "unexpected Live boot context path")
     trust = build.get("trust")
     anchors = trust.get("anchors_sha256") if isinstance(trust, dict) else None
-    require(isinstance(anchors, list) and anchors
+    require(isinstance(anchors, list) and 1 <= len(anchors) <= 16
             and all(isinstance(a, str) and re.fullmatch("[0-9a-f]{64}", a) for a in anchors),
             "No valid Live trust anchors in the build")
     return build
