@@ -3185,42 +3185,6 @@ async fn signed_request_for_config(
     })
 }
 
-/// One signed call to Manage's Live v1 endpoints (`.../nest/live{suffix}`)
-/// for `live::sync`: the status, the bounded answer and Manage's error code.
-pub(crate) async fn live_call(
-    config: &AppConfig,
-    method: Method,
-    suffix: &str,
-    body: Vec<u8>,
-    timeout: std::time::Duration,
-) -> Result<(reqwest::StatusCode, Vec<u8>, Option<String>)> {
-    let managed = load_managed_identity_from_config(config)?;
-    require_activated_identity(&managed)?;
-    let path = format!(
-        "/v1/agent/devices/{}/nest/live{suffix}",
-        managed_device_id(&managed)?
-    );
-    let has_body = !body.is_empty();
-    let mut request = signed_request_for_config(config, &managed, method, &path, body)
-        .await?
-        .timeout(timeout);
-    if has_body {
-        request = request.header(CONTENT_TYPE, "application/json");
-    }
-    let mut response = request
-        .send()
-        .await
-        .context("Live request to Manage failed")?;
-    let status = response.status();
-    let body = read_bounded_response_body(&mut response, "Live").await?;
-    let detail = if status.is_success() {
-        None
-    } else {
-        managed_api_error_detail(&body)
-    };
-    Ok((status, body, detail))
-}
-
 fn signed_binary_request(
     state: &AppState,
     managed: &ManagedState,

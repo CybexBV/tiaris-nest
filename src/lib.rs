@@ -17,7 +17,6 @@ pub mod db;
 pub mod disk;
 pub mod error;
 pub mod host;
-pub mod live;
 pub mod maintenance;
 pub mod manage;
 pub(crate) mod manage_source;
@@ -64,22 +63,18 @@ pub struct AppState {
     /// file route counted.
     pub cache_egress: Arc<CacheEgressCounters>,
     pub(crate) build_admission: Arc<resources::Admission>,
-    /// Tiaris Live: dormant until an image is staged (`live`).
-    pub live: Arc<live::Live>,
 }
 
 impl AppState {
     pub fn new(config: AppConfig, db: SqlitePool) -> Self {
         let runtime = RuntimeSettings::from_config(&config);
         let cache_egress = Arc::new(CacheEgressCounters::restore(&config.paths.data_dir));
-        let live = Arc::new(live::Live::new(&config));
         Self {
             config: Arc::new(config),
             db,
             runtime: Arc::new(RwLock::new(runtime)),
             cache_egress,
             build_admission: Arc::new(resources::Admission::default()),
-            live,
         }
     }
 

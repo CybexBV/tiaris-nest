@@ -24,14 +24,6 @@ let
     required_system_versions = { kernel = config.boot.kernelPackages.kernel.version; linux-firmware = pkgs.linux-firmware.version; nix = config.nix.package.version; tiaris-nest = a.package.version; systemd-boot = config.systemd.package.version; };
   });
   baseUnit = { path = [ pkgs.coreutils pkgs.curl pkgs.jq pkgs.util-linux pkgs.systemd pkgs.nix pkgs.python3 a.package bootstrapPackage runtime ]; };
-  # IT signs one staff device in to a Tiaris Live room (as root or the
-  # service user): prints a one-use code.
-  liveStaffCode = pkgs.writeShellScriptBin "tiaris-live-staff-code" ''
-    set -eu
-    run=(${a.package}/bin/tiaris-nest --config /etc/tiaris-nest/config.toml live-staff-code "$@")
-    if [ "$(id -u)" = 0 ]; then exec ${pkgs.util-linux}/bin/runuser -u tiaris-nest -- "''${run[@]}"; fi
-    exec "''${run[@]}"
-  '';
   rootService = name: {
     description = "Tiaris Nest ${name}";
     serviceConfig = { Type = "oneshot"; ExecStart = command name; UMask = "0077"; };
@@ -184,7 +176,7 @@ in {
     documentation.info.enable = lib.mkForce false;
     documentation.nixos.enable = lib.mkForce false;
     environment.defaultPackages = lib.mkForce [ ];
-    environment.systemPackages = [ liveStaffCode a.package bootstrapPackage runtime pkgs.iproute2 pkgs.iputils pkgs.curl pkgs.jq pkgs.nftables pkgs.dnsmasq pkgs.openssh pkgs.python3 pkgs.tftp-hpa ];
+    environment.systemPackages = [ a.package bootstrapPackage runtime pkgs.iproute2 pkgs.iputils pkgs.curl pkgs.jq pkgs.nftables pkgs.dnsmasq pkgs.openssh pkgs.python3 pkgs.tftp-hpa ];
     services.openssh = {
       enable = true;
       settings = { PasswordAuthentication = false; KbdInteractiveAuthentication = false; PermitRootLogin = "no"; PubkeyAuthentication = true; AllowUsers = [ "tiaris-support" ]; TrustedUserCAKeys = "/etc/ssh/tiaris-nest-ca.pub"; AuthorizedPrincipalsFile = "/etc/ssh/tiaris-nest-principals"; AllowAgentForwarding = true; AllowTcpForwarding = "yes"; GatewayPorts = "no"; PermitTunnel = "no"; X11Forwarding = false; };
@@ -225,9 +217,6 @@ in {
       "r! /root/.cache/nix/binary-cache-v*.sqlite*"
       "d /run/lock/tiaris-nest 0750 root tiaris-nest -"
       "f /run/lock/tiaris-nest/maintenance.lock 0660 root tiaris-nest -"
-      # Tiaris Live: root-owned signed images; `current` opts the Nest in.
-      "d /var/cache/tiaris-nest/live 0755 root root -"
-      "d /var/cache/tiaris-nest/live/images 0755 root root -"
       "d /run/tiaris-nest-network 0750 root tiaris-nest -"
       "f /run/tiaris-nest-network/reconfigure.lock 0600 root root -"
       "d /etc/tiaris-nest 0755 root root -"
@@ -304,14 +293,6 @@ in {
     systemd.services.tiaris-nest-firewall = (rootService "firewall") // {
       wantedBy = [ "multi-user.target" ]; after = [ "tiaris-nest-first-boot.service" ]; before = [ "sshd.service" ];
       serviceConfig = { Type = "oneshot"; ExecStart = command "firewall"; RemainAfterExit = true; };
-    };
-    # Staging or removing a Tiaris Live image opens or closes its LAN port.
-    systemd.services.tiaris-nest-live-firewall = (rootService "firewall") // {
-      after = [ "tiaris-nest-firewall.service" ];
-    };
-    systemd.paths.tiaris-nest-live-firewall = {
-      wantedBy = [ "multi-user.target" ];
-      pathConfig.PathChanged = "/var/cache/tiaris-nest/live/current";
     };
     # The boot file server leaves at once while the server has no IPv4 address
     # ("cannot resolve local IPv4 bind address"). It starts once the network is

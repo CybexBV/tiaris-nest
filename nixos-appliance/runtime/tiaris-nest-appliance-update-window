@@ -44,7 +44,6 @@ BUSY_WORDS = {
     'computers_starting': 'computers are starting or installing from it',
     'building_apps': 'it is building apps',
     'remote_assistance': 'a remote assistance session is open',
-    'live_sitting': 'it holds a Tiaris Live exam',
     'activity_unknown': 'it could not read its own activity',
 }
 
