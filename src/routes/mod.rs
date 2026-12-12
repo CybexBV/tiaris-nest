@@ -53,6 +53,14 @@ pub fn router(state: AppState) -> Router {
             "/boot-session/:session_id/context.cpio",
             get(netboot::serve_context),
         )
+        .route(
+            "/live/v1/image/:key/:component",
+            get(crate::live::serve_image),
+        )
+        .route(
+            "/live/v1/boot/:session/context.cpio",
+            get(crate::live::serve_boot_context),
+        )
         .layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT_BYTES))
         .layer(middleware::from_fn(add_security_headers))
         .layer(TraceLayer::new_for_http().make_span_with(request_trace_span))

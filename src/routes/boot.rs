@@ -76,6 +76,9 @@ pub async fn boot_mac(
     connect: Option<ConnectInfo<SocketAddr>>,
 ) -> AppResult<Response> {
     let checker = is_local_checker_request(&query, &headers, connect.as_ref().map(|value| value.0));
+    if let Some(script) = live_script(&state, Some(&mac), checker).await {
+        return Ok(ipxe_response(script));
+    }
     let identity = query.reported_identity();
     let script = build_boot_script(
         &state,
@@ -97,6 +100,9 @@ pub async fn boot_serial(
     connect: Option<ConnectInfo<SocketAddr>>,
 ) -> AppResult<Response> {
     let checker = is_local_checker_request(&query, &headers, connect.as_ref().map(|value| value.0));
+    if let Some(script) = live_script(&state, query.mac.as_deref(), checker).await {
+        return Ok(ipxe_response(script));
+    }
     let identity = BootIdentity::from_reported(query.uuid.as_deref(), Some(serial));
     let script = build_boot_script(
         &state,
@@ -124,6 +130,10 @@ pub async fn boot_select_profile(
     }
 
     let checker = is_local_checker_request(&query, &headers, connect.as_ref().map(|value| value.0));
+    // A PC of a held Live room never reaches a menu choice.
+    if let Some(script) = live_script(&state, query.mac.as_deref(), checker).await {
+        return Ok(ipxe_response(script));
+    }
     let identity = query.reported_identity();
     let mac = normalized_optional_mac(query.mac)?;
     let serial = clean_optional(identity.serial.clone());
@@ -700,6 +710,17 @@ pub(super) async fn create_installer_launch_for_runtime(
             ))
         }
     }
+}
+
+/// What Tiaris Live sends a PC of a held room (the exam image or back to
+/// Windows); None for every other computer.
+async fn live_script(state: &AppState, mac: Option<&str>, checker: bool) -> Option<String> {
+    if checker {
+        return None;
+    }
+    let mac = normalize_mac(mac?).ok()?;
+    let base = state.runtime_settings().public_base_url;
+    state.live.boot_script(&mac, &base).await
 }
 
 fn normalized_optional_mac(mac: Option<String>) -> AppResult<Option<String>> {

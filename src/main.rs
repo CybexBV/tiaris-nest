@@ -78,6 +78,14 @@ async fn main() -> anyhow::Result<()> {
 
     ensure_managed_command_is_not_root(&config, &command)?;
 
+    if let Command::LiveStaffCode { name, hours } = &command {
+        println!(
+            "{}",
+            tiaris_nest::live::issue_staff_code(&config, name, *hours)?
+        );
+        return Ok(());
+    }
+
     if !config.manage.enabled && config.auth.admin_token == "change-me" {
         warn!("admin token is still set to the example value");
     }
@@ -120,6 +128,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::FreeCacheSpace { available_bytes } => {
             tiaris_nest::cache::free_space(&pool, &config, available_bytes).await
+        }
+        Command::LiveStaffCode { .. } => {
+            unreachable!("live-staff-code exits before database setup")
         }
     }
 }
@@ -199,6 +210,7 @@ async fn run_server(
     }
     tiaris_nest::console_status::spawn(state.clone());
     tiaris_nest::activity::spawn(state.clone());
+    tiaris_nest::live::spawn(state.clone());
     tiaris_nest::resources::spawn(
         state.clone(),
         resources_evidence_path(&state.config.paths.data_dir),
