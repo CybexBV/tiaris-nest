@@ -75,16 +75,6 @@ pub enum Command {
     },
     SyncOnce,
     PrintConfig,
-    /// Tiaris Live: print a one-use code that signs one staff device in to
-    /// the room page. Run as the service user.
-    LiveStaffCode {
-        /// Who the code is for, shown in the room's history.
-        #[arg(long)]
-        name: String,
-        /// Hours the code stays valid (1 to 24).
-        #[arg(long, default_value_t = 12)]
-        hours: u32,
-    },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -99,8 +89,6 @@ pub struct AppConfig {
     pub update: UpdateConfig,
     pub workstation_netboot: WorkstationNetbootConfig,
     pub manage: ManageConfig,
-    /// Tiaris Live (`live`): dormant until root stages an image.
-    pub live: crate::live::LiveConfig,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -484,7 +472,6 @@ impl AppConfig {
             "update.trusted_public_key",
             &self.update.trusted_public_key,
         )?;
-        self.live.normalize(&self.paths.data_dir)?;
         self.manage.api_url = if self.manage.api_url.trim().is_empty() {
             String::new()
         } else {

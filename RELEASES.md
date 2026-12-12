@@ -4,8 +4,6 @@ Current appliance builds use NixOS from the same non-flake nixpkgs pin as the
 workstation runtime. Ubuntu appliances require human reinstall; they are never
 an update predecessor for a NixOS candidate.
 
-See [Preparing a Tiaris Live image](docs/live-image.md) for the separate, opt-in practice exam build.
-
 ## Signed artifacts
 
 The outer `tiaris.nest.release.v1` remains stable:

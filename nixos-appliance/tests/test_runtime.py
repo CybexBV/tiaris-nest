@@ -521,10 +521,6 @@ class NetworkPolicy(unittest.TestCase):
         self.assertTrue(rules.endswith('tcp dport 22 drop\n}\n}\n'))
         with self.assertRaises(ValueError):
             firewall.render('192.0.2.0/24; accept', False)
-        self.assertNotIn('8443', rules)
-        live = firewall.render('192.0.2.0/24\n', True, live=True)
-        self.assertIn('tcp dport 8443 accept', live)
-        self.assertTrue(live.endswith('tcp dport 22 drop\n}\n}\n'))
 
 
 class PermissionLayout(unittest.TestCase):
