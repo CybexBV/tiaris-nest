@@ -433,10 +433,10 @@ impl Live {
         core.journal.farewells.retain(|f| f.until > now);
         let routes = core.journal.returns.len();
         core.journal.returns.retain(|r| r.until > now);
-        if routes != core.journal.returns.len()
-            && let Err(error) = core.persist()
-        {
-            warn!(error = %error, "Live boot return expiry could not be recorded");
+        if routes != core.journal.returns.len() {
+            if let Err(error) = core.persist() {
+                warn!(error = %error, "Live boot return expiry could not be recorded");
+            }
         }
         // The clock floor matters while a sitting is held; an idle Nest does
         // not write its disk for it.
