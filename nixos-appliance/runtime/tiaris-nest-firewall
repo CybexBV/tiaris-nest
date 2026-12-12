@@ -43,7 +43,10 @@ def render(content, existing, live=False):
         'udp dport { 3478, 61000-61040 } accept',
     ]
     if live:
-        rules += [f'tcp dport {LIVE_PORT} accept']
+        rules += [
+            f'ip saddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} tcp dport {LIVE_PORT} accept',
+            f'ip6 saddr fc00::/7 tcp dport {LIVE_PORT} accept',
+        ]
     for family, selected in (('ip', v4), ('ip6', v6)):
         if selected:
             rules += [family + ' saddr { ' + ', '.join(str(address) for address in selected) + ' } tcp dport 22 accept']
