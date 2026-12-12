@@ -254,7 +254,7 @@ fn a_moved_attempt_waits_for_the_old_writer() {
 fn hand_overs_wait_unless_staff_say_the_pc_is_off() {
     let (mut journal, start) = held();
     let s = sitting(&mut journal);
-    let (_old, _) = join(s, A1, start);
+    let (former, _) = join(s, A1, start);
     admit(s, A1, start);
     let t = start + Duration::minutes(5);
     // The Nest restarted: no last request known, so count from now.
@@ -275,6 +275,31 @@ fn hand_overs_wait_unless_staff_say_the_pc_is_off() {
         to_mac: A1.into(),
         pc_off: true,
     };
+    let competing = StaffActionKind::Move {
+        attempt_id: att2(),
+        to_mac: A1.into(),
+        pc_off: true,
+    };
+    assert_eq!(
+        act(s, competing, &HashMap::new(), t),
+        Err(Refusal::Conflict("seat_retired"))
+    );
+    assert_eq!(s.seat_state(&former, t).unwrap().attempt_id, None);
+    assert_eq!(
+        act(
+            s,
+            StaffActionKind::Admit {
+                mac: A1.into(),
+                session: Some(former),
+                pc_off: true
+            },
+            &HashMap::new(),
+            t
+        ),
+        Err(Refusal::Conflict("seat_retired"))
+    );
+    join(s, A1, t);
+    admit(s, A1, t);
     act(s, back, &HashMap::new(), t + Duration::seconds(5)).unwrap();
     let attempt = s.attempt(att1()).unwrap();
     assert_eq!(
@@ -284,6 +309,8 @@ fn hand_overs_wait_unless_staff_say_the_pc_is_off() {
 
     let (fresh, _) = join(s, A2, start);
     admit(s, A2, start);
+    join(s, A3, t);
+    admit(s, A3, t);
     let off = StaffActionKind::Move {
         attempt_id: att2(),
         to_mac: A3.into(),
@@ -661,4 +688,24 @@ fn boot_tokens_are_one_use_and_bound_to_their_pc() {
     // Before the preparation time PCs still start Windows.
     assert!(!s.boots_live(start - Duration::minutes(21)));
     assert!(s.boots_live(now));
+}
+
+#[test]
+fn recovery_preserves_the_original_save_time() {
+    let (mut journal, start) = held();
+    let s = sitting(&mut journal);
+    let (id, _) = join(s, A1, start);
+    admit(s, A1, start);
+    let receipt = save(s, &id, &meta(att1(), 1, 1, false, b"saved"), start).unwrap();
+    let later = start + Duration::hours(2);
+    act(
+        s,
+        StaffActionKind::FinalizeWithoutSeat { attempt_id: att1() },
+        &HashMap::new(),
+        later,
+    )
+    .unwrap();
+    let recovered = s.attempt(att1()).unwrap().final_.as_ref().unwrap();
+    assert_eq!(recovered.saved.saved_at, receipt.saved_at);
+    assert_eq!(recovered.source, FinalSource::StaffRecovered);
 }

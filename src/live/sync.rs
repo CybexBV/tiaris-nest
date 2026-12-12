@@ -141,6 +141,9 @@ fn take_plans(core: &mut Core, list: PlanList, organization_id: &str, now: DateT
         let id = plan.sitting_id;
         let expired = plan.ends_at <= now;
         if core.journal.accept(plan, now) {
+            if let Some(image) = core.image.clone().filter(|img| img.still_intact()) {
+                core.record_verified_image(&image.id);
+            }
             // The WAN may have failed between arming and first delivery. Manage
             // keeps the mandate until we explicitly return it. Only a *new*
             // plan can expire here. A held sitting must collect every final.
@@ -345,6 +348,29 @@ mod tests {
 
     fn list(plans: Vec<serde_json::Value>) -> PlanList {
         serde_json::from_value(json!({ "version": 1, "plans": plans })).unwrap()
+    }
+
+    #[test]
+    fn idle_image_verification_survives_loss_of_the_cache_after_handoff() {
+        use crate::live::image::tests::{owner, stage};
+        let dir = std::env::temp_dir().join(format!("live-cached-{}", Uuid::new_v4()));
+        let staged = stage(&dir, &["e".repeat(64)], true);
+        let image = image::admit(&dir, &staged.id, owner(), &[staged.public_key]).unwrap();
+        let store = std::sync::Arc::new(crate::live::Store::open(&dir.join("state")).unwrap());
+        let mut core = Core {
+            store: Some(store.clone()),
+            image: Some(std::sync::Arc::new(image)),
+            journal: Journal::new(),
+            ..Core::default()
+        };
+        let mut plan = plan_value(30);
+        plan["image_id"] = json!(staged.id);
+        take_plans(&mut core, list(vec![plan]), ORG, Utc::now());
+        core.image = None;
+        let held = store.load_journal::<Journal>().unwrap().active.unwrap();
+        assert!(held.image_verified);
+        assert_eq!(held.plan.image_id, staged.id);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

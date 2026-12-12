@@ -1060,13 +1060,7 @@ impl Sitting {
                     return Err(Refusal::Conflict("final_exists"));
                 }
                 let (saved, source) = match &attempt.checkpoint {
-                    Some(checkpoint) => (
-                        Saved {
-                            saved_at: now,
-                            ..checkpoint.clone()
-                        },
-                        FinalSource::StaffRecovered,
-                    ),
+                    Some(checkpoint) => (checkpoint.clone(), FinalSource::StaffRecovered),
                     None => {
                         let empty = ContentDigest::empty();
                         (
@@ -1167,6 +1161,17 @@ impl Sitting {
                 .map(|s| s.id.clone())
                 .ok_or(Refusal::Conflict("not_joined"))?,
         };
+        // An old writer can still poll for release but cannot see a second
+        // student's work. Only a fresh boot can turn this PC into a spare.
+        if self.seats[seat_index].retired {
+            if self
+                .admitted_session(mac)
+                .is_some_and(|s| s.id == session_id)
+            {
+                return Err(Refusal::Conflict("seat_retired"));
+            }
+            self.seats[seat_index].retired = false;
+        }
         self.take_seat(mac, &session_id, now);
         if let Some(attempt_id) = self.seats[seat_index].attempt_id {
             let index = self.attempt_index(attempt_id).ok_or(Refusal::NotFound)?;
@@ -1210,6 +1215,9 @@ impl Sitting {
         let to = self.seat_index(to_mac).ok_or(Refusal::NotFound)?;
         if from == to_mac || self.seats[to].attempt_id.is_some() {
             return Err(Refusal::Conflict("seat_taken"));
+        }
+        if self.seats[to].retired {
+            return Err(Refusal::Conflict("seat_retired"));
         }
         let from_index = self.seat_index(&from).ok_or(Refusal::NotFound)?;
         self.seats[from_index].attempt_id = None;

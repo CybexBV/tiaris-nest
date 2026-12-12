@@ -141,14 +141,13 @@ impl TlsMaterial {
     /// `anchors_sha256` would: roots are only the anchors in `ca.pem`.
     pub fn verify_for(&self, anchors_sha256: &[String], host: &str) -> Result<()> {
         let mut roots = RootCertStore::empty();
-        let mut intermediates: Vec<CertificateDer<'static>> = self.chain[1..].to_vec();
+        // The signed EFI client has no context yet. It must be able to
+        // reach us using just the intermediates served by the listener.
         for (cert, digest) in self.ca.iter().zip(self.ca_sha256()) {
             if anchors_sha256.contains(&digest) {
                 roots
                     .add(cert.clone())
                     .map_err(|_| anyhow!("a Live trust anchor in ca.pem is malformed"))?;
-            } else {
-                intermediates.push(cert.clone());
             }
         }
         if roots.is_empty() {
@@ -163,7 +162,13 @@ impl TlsMaterial {
         let name = ServerName::try_from(host.to_string())
             .map_err(|_| anyhow!("Live host is not a valid TLS name"))?;
         verifier
-            .verify_server_cert(&self.chain[0], &intermediates, &name, &[], UnixTime::now())
+            .verify_server_cert(
+                &self.chain[0],
+                &self.chain[1..],
+                &name,
+                &[],
+                UnixTime::now(),
+            )
             .map_err(|error| anyhow!("the Live server certificate does not verify: {error}"))?;
         Ok(())
     }
@@ -372,6 +377,17 @@ mod tests {
         assert!(!material.unchanged(&dir));
         let material = TlsMaterial::load(&dir).unwrap();
         let root_anchor = hex::encode(Sha256::digest(&root.der));
+        assert!(
+            material
+                .verify_for(std::slice::from_ref(&root_anchor), "nest.school.example")
+                .is_err()
+        );
+        fs::write(
+            dir.join("server.pem"),
+            leaf.cert_pem() + &nest_ca.cert_pem(),
+        )
+        .unwrap();
+        let material = TlsMaterial::load(&dir).unwrap();
         material
             .verify_for(&[root_anchor], "nest.school.example")
             .unwrap();

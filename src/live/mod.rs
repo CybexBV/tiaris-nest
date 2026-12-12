@@ -110,6 +110,18 @@ impl Core {
         Ok(())
     }
 
+    /// Remember the verified plan even if the cached files later disappear.
+    /// This is evidence for collection, never permission to boot missing files.
+    fn record_verified_image(&mut self, id: &str) -> bool {
+        if let Some(s) = &mut self.journal.active {
+            if s.plan.image_id == id && !s.image_verified {
+                s.image_verified = true;
+                return true;
+            }
+        }
+        false
+    }
+
     fn now(&mut self) -> DateTime<Utc> {
         self.journal.clock(Utc::now())
     }
@@ -297,12 +309,15 @@ impl Live {
             return;
         };
         {
-            let core = self.core.lock().await;
+            let mut core = self.core.lock().await;
             if core
                 .image
                 .as_ref()
                 .is_some_and(|image| image.id == wanted && image.still_intact())
             {
+                if core.record_verified_image(&wanted) {
+                    let _ = core.persist();
+                }
                 return;
             }
         }
@@ -328,11 +343,11 @@ impl Live {
 
     async fn set_image(&self, image: Option<Arc<AdmittedImage>>, problem: Option<String>) {
         let mut core = self.core.lock().await;
-        if let (Some(image), Some(sitting)) = (&image, core.journal.active.as_mut()) {
-            if sitting.plan.image_id == image.id && !sitting.image_verified {
-                sitting.image_verified = true;
-                let _ = core.persist();
-            }
+        if image
+            .as_ref()
+            .is_some_and(|img| core.record_verified_image(&img.id))
+        {
+            let _ = core.persist();
         }
         core.image = image;
         core.image_problem = problem;
@@ -377,7 +392,11 @@ impl Live {
         // Updates wait from 30 minutes before preparation until the release:
         // a sitting armed days ahead does not block them meanwhile.
         let want_hold = core.journal.active.as_ref().is_some_and(|sitting| {
-            !sitting.phase(now).terminal()
+            (!sitting.phase(now).terminal()
+                || sitting
+                    .attempts
+                    .iter()
+                    .any(|a| a.final_.as_ref().is_some_and(|f| f.received_at.is_none())))
                 && now >= sitting.plan.prepare_at - Duration::minutes(HOLD_LEAD_MINUTES)
         });
         self.holding.store(want_hold, Ordering::SeqCst);
