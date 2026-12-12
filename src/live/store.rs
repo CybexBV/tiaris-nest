@@ -106,12 +106,10 @@ impl Store {
     /// the journal rename can then only protect extra PCs. All MACs from
     /// the prior sitting stay covered through its Windows return period.
     pub fn protect_boot(&self, journal: &super::custody::Journal) -> Result<()> {
-        let Some(active) = &journal.active else {
-            return Ok(());
-        };
-        let mut macs: Vec<_> = active
-            .seats
+        let mut macs: Vec<_> = journal
+            .active
             .iter()
+            .flat_map(|active| &active.seats)
             .map(|s| s.mac.as_str())
             .chain(journal.returns.iter().map(|r| r.mac.as_str()))
             .collect();
@@ -132,7 +130,6 @@ impl Store {
         let text = fs::read_to_string(dir.join("boot-macs")).ok()?;
         let (digest, data) = text.split_once('\n')?;
         if super::wire::sha256_hex(data.as_bytes()) != digest
-            || data.is_empty()
             || !data.lines().all(super::wire::is_canonical_mac)
         {
             return None;

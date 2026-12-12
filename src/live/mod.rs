@@ -389,15 +389,11 @@ impl Live {
     async fn housekeeping(&self) {
         let mut core = self.core.lock().await;
         let now = core.now();
-        // Updates wait from 30 minutes before preparation until the release:
-        // a sitting armed days ahead does not block them meanwhile.
+        // A release or cancellation made offline is still ours until
+        // Manage accepts the terminal report and stops offering the plan.
         let want_hold = core.journal.active.as_ref().is_some_and(|sitting| {
-            (!sitting.phase(now).terminal()
-                || sitting
-                    .attempts
-                    .iter()
-                    .any(|a| a.final_.as_ref().is_some_and(|f| f.received_at.is_none())))
-                && now >= sitting.plan.prepare_at - Duration::minutes(HOLD_LEAD_MINUTES)
+            now >= sitting.plan.prepare_at - Duration::minutes(HOLD_LEAD_MINUTES)
+                && !core.journal.ready_to_archive(now)
         });
         self.holding.store(want_hold, Ordering::SeqCst);
         self.update_hold(want_hold);
@@ -435,7 +431,13 @@ impl Live {
             }
         }
         core.journal.farewells.retain(|f| f.until > now);
+        let routes = core.journal.returns.len();
         core.journal.returns.retain(|r| r.until > now);
+        if routes != core.journal.returns.len()
+            && let Err(error) = core.persist()
+        {
+            warn!(error = %error, "Live boot return expiry could not be recorded");
+        }
         // The clock floor matters while a sitting is held; an idle Nest does
         // not write its disk for it.
         let floor_stale = core
@@ -733,6 +735,38 @@ pub(crate) mod tests {
         store.protect_boot(&journal).unwrap();
         store.save_journal(&journal).unwrap();
         (dir, config)
+    }
+
+    #[tokio::test]
+    async fn offline_cancellation_holds_updates_until_manage_confirms_then_boot_routes_expire() {
+        let (dir, config) = restarted_with_plan(10);
+        let live = Live::new(&config);
+        {
+            let mut core = live.core.lock().await;
+            core.journal.active.as_mut().unwrap().cancelled_at = Some(Utc::now());
+        }
+        live.housekeeping().await;
+        assert!(live.holds_sitting());
+        {
+            let mut core = live.core.lock().await;
+            let s = core.journal.active.as_mut().unwrap();
+            s.terminal_reported = true;
+            s.dropped_by_manage = true;
+        }
+        live.housekeeping().await;
+        assert!(!live.holds_sitting());
+        assert_eq!(
+            Store::protected_macs(&config.live.state_dir).unwrap().len(),
+            3
+        );
+        live.core
+            .lock()
+            .await
+            .journal
+            .clock(Utc::now() + Duration::minutes(16));
+        live.housekeeping().await;
+        assert_eq!(Store::protected_macs(&config.live.state_dir), Some(vec![]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
