@@ -85,6 +85,12 @@ in {
         access_log off;
       '';
     };
+    # Tiaris Live: files of the signed image a held sitting pins (src/live).
+    # Staged by root under /var/cache/tiaris-nest/live/images/<id>/.
+    locations."~ \"^/_tiaris/live/(?<live_image>[0-9a-f]{64})/(?<live_component>bzImage|initrd|live\\.squashfs|live\\.efi)$\"" = {
+      alias = "/var/cache/tiaris-nest/live/images/$live_image/$live_component";
+      extraConfig = handedFile;
+    };
     # The installer checks this exact ETag (Tiaris agent, installer_kexec.rs).
     locations."~ \"^/_tiaris/netboot/(?<bundle>[0-9a-f]{64})/(?<component>bzImage|initrd|nix-store\\.squashfs)$\"" = {
       alias = "/var/cache/tiaris-nest/www/netboot/$bundle/$component";

@@ -30,6 +30,13 @@ ed25519-dalek = "3"
 hex = "0.4"
 # Wraps response bodies to count downloads in flight (already in the graph through axum).
 http-body = "1"
+# Tiaris Live's LAN HTTPS listener (already in the graph through axum and
+# reqwest); `ring` also seals the custody copies (AES-256-GCM).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+ring = "0.17"
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+tower = { version = "0.5", features = ["util"] }
 libc = "0.2"
 mime_guess = "2.0"
 rand = "0.8"

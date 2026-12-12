@@ -358,6 +358,9 @@ async fn busy_reasons(state: &AppState, now: DateTime<Utc>) -> Vec<&'static str>
     if let Some(reason) = busy_from_turn_check(turn_relay_active()) {
         busy.push(reason);
     }
+    if state.live.holds_sitting() {
+        busy.push("live_sitting");
+    }
     busy.dedup();
     busy
 }

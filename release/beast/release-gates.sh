@@ -84,6 +84,8 @@ gate_nix() {
   local expression
   nix-instantiate --version
   nix-instantiate --parse release/workstation-netboot.nix >/dev/null
+  nix-instantiate --parse release/live-image.nix >/dev/null
+  nix-instantiate --parse release/live-tools.nix >/dev/null
   nix-instantiate --parse release/release-tools.nix >/dev/null
   for expression in nixos-appliance/*.nix; do nix-instantiate --parse "$expression" >/dev/null; done
 }

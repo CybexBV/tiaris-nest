@@ -8,9 +8,13 @@ from appliance_state import read
 
 EFFECTIVE_CIDRS = Path('/run/tiaris-nest-network/management-cidrs.txt')
 CONTROL_CIDRS = Path('/var/lib/tiaris-nest/control/management-cidrs.txt')
+# Root stages a Tiaris Live image and points this file at it: only then do
+# seats and staff reach the Nest's LAN HTTPS listener.
+LIVE_CURRENT = Path('/var/cache/tiaris-nest/live/current')
+LIVE_PORT = 8443
 
 
-def render(content, existing):
+def render(content, existing, live=False):
     raw = [ipaddress.ip_network(line.strip(), strict=False) for line in content.splitlines() if line.strip()]
     if len(raw) > 128:
         raise ValueError('too many management CIDRs')
@@ -38,6 +42,11 @@ def render(content, existing):
         # which restricts it to private IPv4 sources and the active LAN IP.
         'udp dport { 3478, 61000-61040 } accept',
     ]
+    if live:
+        rules += [
+            f'ip saddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} tcp dport {LIVE_PORT} accept',
+            f'ip6 saddr fc00::/7 tcp dport {LIVE_PORT} accept',
+        ]
     for family, selected in (('ip', v4), ('ip6', v6)):
         if selected:
             rules += [family + ' saddr { ' + ', '.join(str(address) for address in selected) + ' } tcp dport 22 accept']
@@ -52,7 +61,7 @@ def main():
     source = args.check_file or (EFFECTIVE_CIDRS if EFFECTIVE_CIDRS.exists() else CONTROL_CIDRS)
     content = read(source, maximum=16384).decode('ascii')
     existing = subprocess.run(['nft', 'list', 'table', 'inet', 'tiaris_nest'], capture_output=True).returncode == 0
-    rules = render(content, existing)
+    rules = render(content, existing, live=LIVE_CURRENT.is_file())
     subprocess.run(['nft', '--check', '-f', '-'], input=rules, text=True, check=True)
     if args.check_file is None:
         subprocess.run(['nft', '-f', '-'], input=rules, text=True, check=True)
