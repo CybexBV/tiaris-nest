@@ -507,7 +507,7 @@ fn validate_recovered_state_transition(
         || active.device_public_key_b64 != probed.device_public_key_b64
         || active.device_public_key_fingerprint != probed.device_public_key_fingerprint
         || active.next_event_sequence < probed.next_event_sequence
-        || active.next_event_sequence > if active.installation_complete { 9 } else { 6 }
+        || active.next_event_sequence > super::recovery::max_next_event_sequence(active)
         || (probed.identity_active && !active.identity_active)
         || (probed.installation_complete && !active.installation_complete)
         || active.updated_at < probed.updated_at
@@ -1627,6 +1627,36 @@ mod tests {
         let mut regressed = probed.clone();
         regressed.next_event_sequence = 2;
         assert!(validate_recovered_state_transition(&probed, &regressed).is_err());
+    }
+
+    /// A NixOS install records events 6 to 8 before it marks itself complete,
+    /// so an interrupted one resumes from 7, 8 or 9 (as `durable_plan` accepts).
+    #[test]
+    fn an_interrupted_nixos_install_resumes_after_its_late_events() {
+        const V3: &str = super::super::protocol::INSTALL_PLAN_SCHEMA_V3;
+        for (schema, complete, sequence, resumes) in [
+            (V3, false, 6, true),
+            (V3, false, 9, true),
+            (V3, false, 10, false),
+            (V3, true, 10, true),
+            (V3, true, 11, false),
+            ("tiaris.nest.install-plan.v1", false, 6, true),
+            ("tiaris.nest.install-plan.v1", false, 7, false),
+            ("tiaris.nest.install-plan.v1", true, 9, true),
+            ("tiaris.nest.install-plan.v1", true, 10, false),
+        ] {
+            let mut probed = durable_state_fixture();
+            probed.plan.schema = schema.to_string();
+            probed.identity_active = true;
+            probed.installation_complete = complete;
+            probed.next_event_sequence = sequence;
+            let active = probed.clone();
+            assert_eq!(
+                validate_recovered_state_transition(&probed, &active).is_ok(),
+                resumes,
+                "{schema} complete={complete} next_event_sequence={sequence}"
+            );
+        }
     }
 
     #[test]

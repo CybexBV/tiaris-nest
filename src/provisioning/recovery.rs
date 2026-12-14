@@ -19,19 +19,7 @@ pub(super) fn durable_plan(
         || durable.management_signing_public_key_b64
             != protocol::standard_base64(verified.signing_key.to_bytes())
         || durable.next_event_sequence < 3
-        || durable.next_event_sequence
-            > if durable.installation_complete
-                && durable.plan.schema == protocol::INSTALL_PLAN_SCHEMA_V3
-            {
-                // One recorded restart without a verified UEFI BootNext.
-                10
-            } else if durable.installation_complete
-                || durable.plan.schema == protocol::INSTALL_PLAN_SCHEMA_V3
-            {
-                9
-            } else {
-                6
-            }
+        || durable.next_event_sequence > max_next_event_sequence(durable)
         || (durable.installation_complete && !durable.identity_active)
     {
         bail!("durable appliance recovery state does not match this signed media")
@@ -54,6 +42,19 @@ pub(super) fn durable_plan(
     )?;
     inventory::revalidate_durable_plan_hardware(&plan, inventory)?;
     Ok(plan)
+}
+
+/// The highest next event sequence a durable state can record. A NixOS
+/// install records events 6 to 8 before it marks itself complete, and one
+/// first-boot handoff event after that.
+pub(super) fn max_next_event_sequence(durable: &super::DurableProvisioningState) -> i64 {
+    let nixos = durable.plan.schema == protocol::INSTALL_PLAN_SCHEMA_V3;
+    match (durable.installation_complete, nixos) {
+        // One recorded restart without a verified UEFI BootNext.
+        (true, true) => 10,
+        (true, false) | (false, true) => 9,
+        (false, false) => 6,
+    }
 }
 
 pub(super) async fn initial_session(
