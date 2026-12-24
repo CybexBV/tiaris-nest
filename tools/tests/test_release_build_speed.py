@@ -270,7 +270,9 @@ name="$(basename "$0")"
 ''' + BARRIER + '''
 printf '%s %s\\n' "$name" "$*" >> "$FAKE_LOG"
 case "$name" in
-  cargo) exit 0 ;;
+  cargo)
+    beside binaries
+    [ -z "${FAKE_BINARIES_FAIL:-}" ] || exit 8 ;;
   git)
     case "$*" in
       *"show -s --format=%ct HEAD"*) echo 1700000000 ;;
@@ -360,7 +362,7 @@ class ReleaseBuildScriptTests(unittest.TestCase):
     def build(self, **changes):
         for marker in self.root.glob('started-*'):
             marker.unlink()
-        environment = {**self.environment, 'FAKE_PARTS': '2' if changes.get('BUILD_REUSE_RUNTIME') == 'true' else '3',
+        environment = {**self.environment, 'FAKE_PARTS': '3' if changes.get('BUILD_REUSE_RUNTIME') == 'true' else '4',
                        **changes}
         return subprocess.run(['bash', '-c', self.script], cwd=self.work, env=environment,
                               capture_output=True, text=True, timeout=120)
@@ -399,7 +401,8 @@ class ReleaseBuildScriptTests(unittest.TestCase):
         self.assertEqual((self.work / 'dist' / self.environment['BUILD_BUNDLE']).read_text(), 'published bytes\n')
 
     def test_every_failing_part_fails_the_build(self):
-        for changes, part in (({'FAKE_RUNTIME_FAIL': '1'}, 'workstation runtime'),
+        for changes, part in (({'FAKE_BINARIES_FAIL': '1'}, 'binaries'),
+                              ({'FAKE_RUNTIME_FAIL': '1'}, 'workstation runtime'),
                               ({'FAKE_FAIL_PART': 'build-closure.sh'}, 'Nest system'),
                               ({'FAKE_FAIL_PART': 'build-template.sh'}, 'setup media')):
             with self.subTest(part=part):

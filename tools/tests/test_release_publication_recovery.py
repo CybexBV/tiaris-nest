@@ -22,8 +22,11 @@ publication = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(publication)
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import hashlib, json, os, pathlib, sys
+import fcntl, hashlib, json, os, pathlib, sys
 path = pathlib.Path(os.environ['TEST_API'])
+# The assets are verified side by side: one command at a time changes the state.
+lock = open(str(path) + '.lock', 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
 data = json.loads(path.read_text())
 arguments = sys.argv[1:]
 data.setdefault('commands', []).append(arguments)

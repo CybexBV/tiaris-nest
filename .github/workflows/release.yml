@@ -66,6 +66,17 @@ jobs:
             -u TIARIS_NEST_PROVISIONING_PUBLIC_KEYS -u TIARIS_NEST_RELEASE_ARTIFACT \
             bash release/beast/release-gates.sh start "$RUNNER_TEMP/tiaris-nest-release-gates"
 
+      # The public closure job runs this same checkout's qualifier once the release
+      # is published. Compiled now, into that job's own target directory, it
+      # is ready then. Only its speed depends on this: what is missing or stale
+      # there, that job's Cargo compiles itself.
+      - name: Compile the public closure qualifier beside the build
+        env:
+          CARGO_TARGET_DIR: /home/john/.local/state/tiaris-nest-ci-target/public-closure
+        run: |
+          nohup cargo build --release --locked --bin tiaris-nest-qualify-public-closure \
+            < /dev/null > "$RUNNER_TEMP/tiaris-nest-qualifier-build.log" 2>&1 &
+
       - name: Validate governed release inputs
         id: release-version
         shell: bash
@@ -336,15 +347,17 @@ jobs:
           # must only read the source, never refresh a checkout's Git index.
           export GIT_OPTIONAL_LOCKS=0
           version="$BUILD_VERSION"
-          TIARIS_NEST_BUILD_MANAGE_ORIGIN="$TIARIS_NEST_BUILD_MANAGE_ORIGIN" \
-            cargo build --release --locked --bin tiaris-nest --bin tiaris-nest-bootstrap
           source_epoch="$(git -C manage-source show -s --format=%ct HEAD)"
           [[ "$source_epoch" =~ ^[1-9][0-9]*$ ]]
           install -d -m 0755 dist
-          install -m 0755 target/release/tiaris-nest dist/tiaris-nest-x86_64-linux
-          install -m 0755 target/release/tiaris-nest-bootstrap "$RUNNER_TEMP/tiaris-nest-bootstrap"
-          test "$("$RUNNER_TEMP/tiaris-nest-bootstrap" required-manage-origin)" = \
-            "$TIARIS_NEST_BUILD_MANAGE_ORIGIN"
+          build_binaries() {
+            TIARIS_NEST_BUILD_MANAGE_ORIGIN="$TIARIS_NEST_BUILD_MANAGE_ORIGIN" \
+              cargo build --release --locked --bin tiaris-nest --bin tiaris-nest-bootstrap
+            install -m 0755 target/release/tiaris-nest dist/tiaris-nest-x86_64-linux
+            install -m 0755 target/release/tiaris-nest-bootstrap "$RUNNER_TEMP/tiaris-nest-bootstrap"
+            test "$("$RUNNER_TEMP/tiaris-nest-bootstrap" required-manage-origin)" = \
+              "$TIARIS_NEST_BUILD_MANAGE_ORIGIN"
+          }
           mapfile -t provisioning_keys < <(printf '%s\n' "$TIARIS_NEST_PROVISIONING_PUBLIC_KEYS" | sed '/^[[:space:]]*$/d')
           template_args=()
           for key in "${provisioning_keys[@]}"; do
@@ -402,9 +415,10 @@ jobs:
             mv "$RUNNER_TEMP/tiaris-nest-template/tiaris-usb-installer.json" \
               "$RUNNER_TEMP/tiaris-usb-installer-record.json"
           }
-          # The workstation runtime, the Nest system closure and the setup media
-          # share only the pinned Tiaris agent and kiosk, which Nix's store locks
-          # build once. Build them side by side; every part must succeed.
+          # The binaries need nothing from the other parts. The workstation
+          # runtime, the Nest system closure and the setup media share only the
+          # pinned Tiaris agent and kiosk, which Nix's store locks build once.
+          # Build them side by side; every part must succeed.
           parts=()
           part_pids=()
           beside() {
@@ -420,6 +434,7 @@ jobs:
           else
             beside "workstation runtime" build_workstation_runtime
           fi
+          beside "binaries" build_binaries
           beside "Nest system" build_system_closure
           beside "setup media" build_setup_media
           for index in "${!part_pids[@]}"; do
@@ -1065,9 +1080,9 @@ jobs:
           test "$immutable" = "true"
           test "$(jq -r '.tag_name' <<<"$published")" = "$GITHUB_REF_NAME"
           python3 -B tools/release-publication.py verify-attestation
-          for path in "${release_asset_paths[@]}"; do
-            gh release verify-asset "$GITHUB_REF_NAME" "$path"
-          done
+          # Side by side: every asset must verify, or xargs fails.
+          printf '%s\0' "${release_asset_paths[@]}" | \
+            xargs -0 -n 1 -P 9 gh release verify-asset "$GITHUB_REF_NAME"
 
       - name: Remove disposable workspace payloads
         if: always()
