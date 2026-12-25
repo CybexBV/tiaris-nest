@@ -88,6 +88,13 @@ class PublicClosureCompilerCacheTests(unittest.TestCase):
         self.assertIn('--phase public-closure', self.cold)
         self.assertIn('name: tiaris-nest-public-closure-${{ github.run_id }}', self.cold)
 
+    def test_the_build_job_compiles_the_same_qualifier_into_the_same_target_beforehand(self):
+        build = WORKFLOW.read_text().split('  release_build:\n', 1)[1].split('  release_publish:\n', 1)[0]
+        ahead = build.split('      - name: Compile the public closure qualifier beside the build\n', 1)[1].split('      - name:', 1)[0]
+        self.assertIn('CARGO_TARGET_DIR: /home/john/.local/state/tiaris-nest-ci-target/public-closure\n', ahead)
+        self.assertIn('cargo build --release --locked --bin tiaris-nest-qualify-public-closure ', ahead)
+        self.assertLess(build.index('Install pinned Rust toolchain'), build.index('Compile the public closure qualifier'))
+
     def test_two_attempts_reuse_compiler_output_and_execute_new_qualification_each_time(self):
         first = self.run_step(self.qualify)
         self.assertEqual(first.returncode, 0, first.stderr)

@@ -22,8 +22,11 @@ publication = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(publication)
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import hashlib, json, os, pathlib, sys
+import fcntl, hashlib, json, os, pathlib, sys
 path = pathlib.Path(os.environ['TEST_API'])
+# The assets are verified side by side: one command at a time changes the state.
+lock = open(str(path) + '.lock', 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
 data = json.loads(path.read_text())
 arguments = sys.argv[1:]
 data.setdefault('commands', []).append(arguments)
@@ -80,7 +83,8 @@ elif arguments[:2] == ['release', 'verify']:
 elif arguments[:2] == ['release', 'verify-asset']:
     asset = pathlib.Path(arguments[3])
     expected = next(value for value in data['assets'] if value['name'] == asset.name)
-    if expected['digest'] != 'sha256:' + hashlib.sha256(asset.read_bytes()).hexdigest():
+    if expected['digest'] != 'sha256:' + hashlib.sha256(asset.read_bytes()).hexdigest() \
+            or asset.name == data.get('unverified_asset'):
         status, error = 1, 'Asset verification failed'
 else:
     status, error = 9, 'Unexpected fake GitHub command'
@@ -196,6 +200,15 @@ class PublicationRecoveryTests(unittest.TestCase):
         self.assertEqual(self.data['verify_calls'], 1)
         self.assertEqual(len([c for c in self.data['commands'] if c[:2] == ['release', 'verify-asset']]), len(ASSETS))
         self.assertIn('--expected-identity', self.data['predecessor_arguments'])
+
+    def test_any_one_asset_that_does_not_verify_fails_the_publication(self):
+        for name in (ASSETS[0], ASSETS[-1]):
+            with self.subTest(asset=name):
+                self.data['unverified_asset'] = name
+                result = self.pipeline()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Asset verification failed', result.stderr)
+                (self.root / 'output').unlink()
 
     def test_publication_carries_no_vm_qualification_evidence(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text()
