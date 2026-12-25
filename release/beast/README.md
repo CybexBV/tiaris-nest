@@ -28,12 +28,14 @@ protected environment key and signature/compatibility checks.
 
 Inside the container Nix builds at most 4 derivations at once with 4 cores each
 (the Dockerfile's `nix.conf`), and the outer Cargo build uses 8 jobs. The release
-workflow runs three parts side by side: the workstation runtime, the Nest system
-closure and the setup media. They are separate `nix-build` processes on the one
-single-user store, whose locks build the Tiaris agent and kiosk they share once;
+workflow runs four parts side by side: that Cargo build of the binaries, the
+workstation runtime, the Nest system closure and the setup media. The last three
+are separate `nix-build` processes on the one single-user store, whose locks build the Tiaris agent and kiosk they share once;
 the container's 12-CPU limit holds them all. Meanwhile, on the host, the release
 gates (`release-gates.sh`) run from a clean checkout of the tag; the build job
-joins them before it signs anything.
+joins them before it signs anything. The public closure job's qualifier is compiled
+there too, into that job's own target directory, so it can start at once after
+publication.
 
 Before compilation, `preflight.sh` checks the native packaging tools and performs
 a compressed cpio archive round trip inside the pinned Nix release-tools shell.
