@@ -252,6 +252,19 @@ Maintenance also repairs stale runtime evidence after an upgrade, even when
 the bundle was checked recently; a corrupt or predecessor bundle cannot renew
 the active runtime's evidence.
 
+Nest keeps a completed build when another SQLite writer holds the database.
+After SQLite's five-second wait, Nest retries the same write on `SQLITE_BUSY`
+(code 5), leaving 100 ms between attempts. The final job result and cache
+record each get up to five minutes of retries. A cancellation committed
+during the wait still takes precedence. Nest reports a failed write if the
+limit expires or another database error occurs. Retrying never rebuilds or
+exports the closure again.
+
+Stage updates, interim logs and cache maintenance writes get up to eight
+attempts. A missing progress or log update does not stop the build. The
+final job record includes the logs. While Nix runs, its supervisor retries
+on the next poll so it can still check for cancellation and timeouts.
+
 The migration history retains the multicast state migration already used by
 the `.19` development appliances. Later builds must preserve that migration
 and its checksum even though multicast is retired, so those appliances can

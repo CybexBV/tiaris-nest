@@ -464,6 +464,27 @@ async fn sweep_stale_job_dirs(config: &AppConfig) {
     }
 }
 
+// Only the final result and cache row decide whether publication succeeded.
+// Missing a stage update must not turn a completed build into a worker error.
+async fn report_stage_progress(
+    pool: &sqlx::SqlitePool,
+    job_id: i64,
+    percent: i32,
+    stage: &str,
+    message: &str,
+) {
+    if let Err(err) =
+        db::update_build_job_progress(pool, job_id, Some(percent), stage, message).await
+    {
+        warn!(
+            error = %safe_error(&err.into()),
+            job_id,
+            stage,
+            "could not persist Nest build progress, continuing the build"
+        );
+    }
+}
+
 async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
     let mut timings = timings::StageTimings::start();
     let spec = match validate_build_spec(&state.config, &job) {
@@ -490,14 +511,7 @@ async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
             return Ok(());
         }
     };
-    db::update_build_job_progress(
-        &state.db,
-        job.id,
-        Some(8),
-        "validating",
-        "Build spec validated",
-    )
-    .await?;
+    report_stage_progress(&state.db, job.id, 8, "validating", "Build spec validated").await;
     // A Blueprint at a ready detected commit builds with narHash-pinned
     // nixpkgs. Storage errors fail closed:
     // without a valid record only the release pin is admitted.
@@ -547,14 +561,14 @@ async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
         }
     };
 
-    db::update_build_job_progress(
+    report_stage_progress(
         &state.db,
         job.id,
-        Some(12),
+        12,
         "preparing",
         "Checking builder capacity and preparing inputs",
     )
-    .await?;
+    .await;
     if let Err(err) = crate::disk::ensure_headroom(
         Path::new("/nix/store"),
         state.config.build.max_artifact_size_bytes,
@@ -719,14 +733,7 @@ async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
         detected.as_ref().map(|ready| ready.nar_hash.as_str()),
     )?;
     let log = SharedLog::new(state.config.build.max_log_bytes);
-    db::update_build_job_progress(
-        &state.db,
-        job.id,
-        Some(25),
-        "building",
-        "Building NixOS closure",
-    )
-    .await?;
+    report_stage_progress(&state.db, job.id, 25, "building", "Building NixOS closure").await;
     let oom_kills_before = cgroup_oom_kill_count();
     timings.finish("preparing");
     let (outcome, realisation_started_at, breakdown) =
@@ -736,14 +743,14 @@ async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
     let logs = log.snapshot().await;
     match outcome {
         ProcessOutcome::Succeeded(exit_code) => {
-            db::update_build_job_progress(
+            report_stage_progress(
                 &state.db,
                 job.id,
-                Some(80),
+                80,
                 "inspecting",
                 "Inspecting build output",
             )
-            .await?;
+            .await;
             let output_info = match inspect_build_output(&state.config, &command).await {
                 Ok(info) => info,
                 Err(err) => {
@@ -803,14 +810,14 @@ async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
             )
             .await;
             timings.finish("inventory");
-            db::update_build_job_progress(
+            report_stage_progress(
                 &state.db,
                 job.id,
-                Some(90),
+                90,
                 "exporting",
                 "Exporting closure to Nest cache",
             )
-            .await?;
+            .await;
             let mut cached = match cache::export_output(
                 &state.db,
                 &state.config,
@@ -862,14 +869,14 @@ async fn execute_claimed_job(state: &AppState, job: BuildJob) -> Result<()> {
                     nixpkgs_nar_hash,
                 ),
             );
-            db::update_build_job_progress(
+            report_stage_progress(
                 &state.db,
                 job.id,
-                Some(96),
+                96,
                 "publishing",
                 "Publishing cache artifact metadata",
             )
-            .await?;
+            .await;
             cache::record_cached_artifact(
                 &state.db,
                 &state.config,
@@ -1020,17 +1027,17 @@ async fn execute_replica_copy(
     )
     .await;
     timings.finish("inventory");
-    db::update_build_job_progress(
+    report_stage_progress(
         &state.db,
         job.id,
-        Some(25),
+        25,
         "copying",
         &format!(
             "Mirroring the verified closure from Nest {}",
             source.server_device_id
         ),
     )
-    .await?;
+    .await;
     let imported = cache::import_replica_closure(
         &state.db,
         &state.config,
@@ -1096,14 +1103,14 @@ async fn execute_replica_copy(
         .await?;
         return Ok(());
     }
-    db::update_build_job_progress(
+    report_stage_progress(
         &state.db,
         job.id,
-        Some(90),
+        90,
         "exporting",
         "Verified mirrored closure in Nest cache",
     )
-    .await?;
+    .await;
     merge_build_metadata(
         &mut cached.metadata,
         &success_result_metadata(
@@ -1115,14 +1122,14 @@ async fn execute_replica_copy(
             nixpkgs_nar_hash,
         ),
     );
-    db::update_build_job_progress(
+    report_stage_progress(
         &state.db,
         job.id,
-        Some(96),
+        96,
         "publishing",
         "Publishing cache artifact metadata",
     )
-    .await?;
+    .await;
     cache::record_cached_artifact(&state.db, &state.config, job, &spec.artifact_type, cached)
         .await?;
     timings.finish("publish");
@@ -3010,10 +3017,12 @@ async fn run_nix_build(
                 ProcessOutcome::Failed(code)
             };
         }
+        // This loop already retries on the next poll. Long retries here
+        // would also delay checking for cancellation and timeouts.
         if last_log_update.elapsed() >= Duration::from_secs(5) {
             let log_snapshot = log.snapshot().await;
             if last_logs_sent.as_deref() != Some(log_snapshot.as_str()) {
-                match db::update_build_job_logs(pool, job.id, &log_snapshot).await {
+                match db::update_build_job_logs_once(pool, job.id, &log_snapshot).await {
                     Ok(()) => last_logs_sent = Some(log_snapshot),
                     Err(err) => warn!(
                         error = %safe_error(&err.into()),
@@ -3034,7 +3043,7 @@ async fn run_nix_build(
                     percent = percent.max(*last_percent);
                 }
                 if last_progress_sent.as_ref() != Some(&(percent, message.clone())) {
-                    match db::update_build_job_progress(
+                    match db::update_build_job_progress_once(
                         pool,
                         job.id,
                         Some(percent),
@@ -3070,7 +3079,14 @@ async fn run_nix_build(
         Ok(result) => result?,
         Err(_) => bail!("nix build output pipes remained open after child exit"),
     }
-    db::update_build_job_logs(pool, job.id, &log.snapshot().await).await?;
+    // The final result writes the same log again, together with the outcome.
+    if let Err(err) = db::update_build_job_logs(pool, job.id, &log.snapshot().await).await {
+        warn!(
+            error = %safe_error(&err.into()),
+            job_id = job.id,
+            "could not persist interim Nest build logs, retaining them in the result"
+        );
+    }
     let parser = progress.lock().await;
     let realisation_started_at = parser.realisation_started_at();
     let breakdown = parser.breakdown();
@@ -3469,6 +3485,71 @@ mod tests {
     use crate::config::{AppConfig, BuildTargetConfig};
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_progress_or_log_write_does_not_discard_success() {
+        let pool = db::connect_with_url("sqlite::memory:").await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        db::create_build_job(
+            &pool,
+            crate::models::CreateBuildJobRequest {
+                requested_artifact_type: "nixos_closure".into(),
+                build_spec: None,
+                target: Some("desktop_experience".into()),
+                system: None,
+                input_revision: "display-failure".into(),
+                input_config_hash: "a".repeat(64),
+                cache_metadata: None,
+            },
+        )
+        .await
+        .unwrap();
+        let job = db::claim_next_build_job(&pool).await.unwrap().unwrap();
+        // Reject every interim write, but allow the terminal update.
+        sqlx::query(
+            "CREATE TRIGGER reject_display BEFORE UPDATE ON nest_build_jobs
+             WHEN NEW.status = 'running'
+             BEGIN SELECT RAISE(ABORT, 'display unavailable'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut config = AppConfig::default();
+        config.build.work_dir =
+            std::env::temp_dir().join(format!("nest-display-{}", uuid::Uuid::new_v4()));
+        let command = NixBuildCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo completed".into()],
+            env: vec![],
+            out_link: config.build.work_dir.join("result"),
+        };
+        let log = SharedLog::new(1024);
+        let outcome = run_nix_build(&pool, &job, &command, &log, &config).await;
+        fs::remove_dir_all(&config.build.work_dir).unwrap();
+        assert!(matches!(outcome.unwrap().0, ProcessOutcome::Succeeded(0)));
+        report_stage_progress(&pool, job.id, 80, "inspecting", "Inspecting build output").await;
+        let running = db::get_build_job(&pool, job.id).await.unwrap();
+        assert!(running.logs.is_empty());
+        assert_eq!(running.progress_stage, job.progress_stage);
+        let done = db::finish_build_job(
+            &pool,
+            job.id,
+            "succeeded",
+            &log.snapshot().await,
+            "",
+            "",
+            "",
+            0,
+            Some(0),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.status, "succeeded");
+        assert_eq!(done.logs.trim(), "completed");
+    }
 
     #[cfg(unix)]
     #[tokio::test]
