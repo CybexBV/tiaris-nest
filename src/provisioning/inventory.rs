@@ -578,35 +578,56 @@ impl Drop for StaticNetworkProbe {
 }
 
 async fn ensure_static_probe_namespace_available() -> Result<()> {
-    let rules = bounded_command_output("ip", &["-4", "rule", "show"], Duration::from_secs(5))
+    let rules = bounded_command_output("ip", &["-N", "-4", "rule", "show"], Duration::from_secs(5))
         .await
         .context("inspect IPv4 policy rules")?;
-    let table_in_use = String::from_utf8(rules)
-        .context("IPv4 policy rule output is not UTF-8")?
-        .lines()
-        .any(|line| {
-            line.split_whitespace()
-                .any(|field| field.trim_end_matches(':') == STATIC_PREFLIGHT_RULE_PRIORITY)
-                || line
-                    .split_whitespace()
-                    .any(|field| field == STATIC_PREFLIGHT_ROUTE_TABLE)
-        });
-    if table_in_use {
-        bail!("reserved static-network preflight policy namespace is already in use")
-    }
+    check_static_probe_rules(std::str::from_utf8(&rules).context("invalid IPv4 policy rules")?)?;
+
+    // A lookup of a never-created table fails, just like a real error. Ask for
+    // all tables by number so even routes without a matching rule are visible.
     let routes = bounded_command_output(
         "ip",
-        &["-4", "route", "show", "table", STATIC_PREFLIGHT_ROUTE_TABLE],
+        &["-N", "-j", "-4", "route", "show", "table", "all"],
         Duration::from_secs(5),
     )
     .await
-    .context("inspect static-network preflight route table")?;
-    if !String::from_utf8(routes)
-        .context("IPv4 route output is not UTF-8")?
-        .trim()
-        .is_empty()
-    {
-        bail!("reserved static-network preflight route table is already in use")
+    .context("inspect IPv4 route tables")?;
+    check_static_probe_routes(&routes)
+}
+
+fn check_static_probe_rules(rules: &str) -> Result<()> {
+    for line in rules.lines() {
+        let mut fields = line.split_whitespace();
+        if fields
+            .next()
+            .and_then(|priority| priority.strip_suffix(':'))
+            == Some(STATIC_PREFLIGHT_RULE_PRIORITY)
+            || fields.any(|field| field == STATIC_PREFLIGHT_ROUTE_TABLE)
+        {
+            bail!("reserved static-network preflight policy namespace is already in use")
+        }
+    }
+    Ok(())
+}
+
+fn check_static_probe_routes(output: &[u8]) -> Result<()> {
+    let routes: Vec<Value> =
+        serde_json::from_slice(output).context("parse IPv4 route inventory")?;
+    for route in routes {
+        if !route.get("dst").is_some_and(Value::is_string) {
+            bail!("missing IPv4 route destination")
+        }
+        // iproute2 omits the main table and can print numeric IDs as strings.
+        let table = match route.get("table") {
+            None => continue,
+            Some(Value::String(id)) => id.parse::<u32>().ok(),
+            Some(id) => id.as_u64().and_then(|id| id.try_into().ok()),
+        }
+        .filter(|id| *id != 0)
+        .context("invalid IPv4 route table number")?;
+        if table.to_string() == STATIC_PREFLIGHT_ROUTE_TABLE {
+            bail!("reserved static-network preflight route table is already in use")
+        }
     }
     Ok(())
 }
@@ -1441,6 +1462,46 @@ fn canonical_json(value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_probe_needs_both_the_rule_priority_and_table_to_be_free() {
+        check_static_probe_rules("0: from all lookup 255\n32766: from all lookup 254").unwrap();
+        for occupied in ["42666: from all lookup 254", "42: from all lookup 42666"] {
+            assert!(check_static_probe_rules(occupied).is_err());
+        }
+    }
+
+    #[test]
+    fn static_probe_accepts_unused_tables_but_never_takes_over_an_existing_route() {
+        check_static_probe_routes(b"[]").unwrap();
+        check_static_probe_routes(
+            br#"[{"dst":"default"},{"dst":"local","table":"255"},{"dst":"default","table":42}]"#,
+        )
+        .unwrap();
+        for table in [json!("42666"), json!(42666), json!("042666")] {
+            let routes = json!([{"dst":"default"}, {"dst":"192.0.2.0/24", "table":table}]);
+            assert!(check_static_probe_routes(routes.to_string().as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn static_probe_rejects_unreadable_route_inventory() {
+        for invalid in [
+            "[",
+            "{}",
+            "[null]",
+            "[{}]",
+            r#"[{"dst":"default","table":null}]"#,
+            r#"[{"dst":"default","table":"unknown"}]"#,
+            r#"[{"dst":"default","table":0}]"#,
+            r#"[{"dst":"default","table":4294967296}]"#,
+        ] {
+            assert!(
+                check_static_probe_routes(invalid.as_bytes()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     fn stable_inventory_fixture() -> NestProvisioningInventory {
         NestProvisioningInventory {
